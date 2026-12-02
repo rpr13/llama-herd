@@ -39,6 +39,7 @@ fn test_build_launch_parameters_defaults() -> TestResult {
         draft_model: None,
         draft_ngl: "".to_owned(),
         model_alias: None,
+        ..UserSettings::default()
     };
 
     let global_config = HashMap::new();
@@ -131,6 +132,7 @@ fn test_build_launch_parameters_overrides() -> TestResult {
         draft_model: Some(PathBuf::from("/models/gemma-draft.gguf")),
         draft_ngl: "16".to_owned(),
         model_alias: None,
+        ..UserSettings::default()
     };
 
     // 3. Setup global overrides
@@ -230,6 +232,7 @@ fn test_build_launch_parameters_speculative_types() -> TestResult {
         draft_model: Some(PathBuf::from("draft.gguf")),
         draft_ngl: "0".to_owned(),
         model_alias: None,
+        ..UserSettings::default()
     };
 
     let params = build_launch_parameters(
@@ -323,6 +326,7 @@ spec-draft-p-min = 0.85
         draft_model: Some(draft_path),
         draft_ngl: "0".to_owned(),
         model_alias: None,
+        ..UserSettings::default()
     };
 
     let params = build_launch_parameters(
@@ -369,6 +373,7 @@ fn test_build_launch_parameters_new_rich_settings() -> TestResult {
         draft_model: None,
         draft_ngl: "".to_owned(),
         model_alias: None,
+        ..UserSettings::default()
     };
 
     let mut global_config = HashMap::new();
@@ -458,6 +463,7 @@ fn test_build_launch_parameters_checkpointing_and_mmap() -> TestResult {
         draft_model: None,
         draft_ngl: "".to_owned(),
         model_alias: None,
+        ..UserSettings::default()
     };
 
     let mut global_config = HashMap::new();
@@ -524,6 +530,7 @@ fn test_build_launch_parameters_subtraction_resolution() -> Result<(), Box<dyn s
         draft_model: None,
         draft_ngl: "".to_owned(),
         model_alias: None,
+        ..UserSettings::default()
     };
 
     let params = build_launch_parameters(
@@ -568,6 +575,7 @@ fn test_build_launch_parameters_tensor_split_and_fit() -> TestResult {
         draft_model: None,
         draft_ngl: "".to_owned(),
         model_alias: None,
+        ..UserSettings::default()
     };
 
     let params = build_launch_parameters(
@@ -688,6 +696,7 @@ fn test_build_launch_parameters_model_alias() -> TestResult {
         draft_model: None,
         draft_ngl: "".to_owned(),
         model_alias: Some("Gemma 4 Custom".to_owned()),
+        ..UserSettings::default()
     };
     let params1 = build_launch_parameters(
         &exe_path,
@@ -719,6 +728,7 @@ fn test_build_launch_parameters_model_alias() -> TestResult {
         draft_model: None,
         draft_ngl: "".to_owned(),
         model_alias: None,
+        ..UserSettings::default()
     };
     let params2 = build_launch_parameters(
         &exe_path,
@@ -797,6 +807,7 @@ fn test_build_launch_parameters_load_mode_and_mlock() -> TestResult {
         draft_model: None,
         draft_ngl: "0".to_owned(),
         model_alias: None,
+        ..UserSettings::default()
     };
 
     // 1. mlock = true generates --load-mode mlock
@@ -876,6 +887,7 @@ fn test_build_launch_parameters_speculative_n_ubatch_and_sampling() -> TestResul
         draft_model: Some(PathBuf::from("draft.gguf")),
         draft_ngl: "0".to_owned(),
         model_alias: None,
+        ..UserSettings::default()
     };
 
     let params = build_launch_parameters(
@@ -917,6 +929,7 @@ fn test_build_launch_parameters_moe_cache_mib() -> TestResult {
         draft_model: None,
         draft_ngl: "0".to_owned(),
         model_alias: None,
+        ..UserSettings::default()
     };
 
     let mut global_config = HashMap::new();
@@ -946,6 +959,579 @@ fn test_build_launch_parameters_moe_cache_mib() -> TestResult {
         .position(|r| r == "--moe-cache-mib")
         .unwrap();
     assert_eq!(router_params[r_moe_idx + 1], "2048");
+
+    Ok(())
+}
+
+#[test]
+fn test_remove_active_pid_preserves_trailing_newline_across_instances() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pids_file = dir.path().join("active_pids.txt");
+
+    // Simulate two entries written by separate llama-herd instances
+    llama_herd::launcher::write_pids_lines_for_test(
+        &pids_file,
+        &["1001:2001".to_owned(), "1002:2002".to_owned()],
+    )
+    .expect("seed pids");
+
+    llama_herd::launcher::remove_pid_from_file(&pids_file, 2001).expect("remove first");
+    let after_remove = std::fs::read_to_string(&pids_file).expect("read after remove");
+    assert_eq!(after_remove, "1002:2002\n");
+
+    llama_herd::launcher::append_pid_to_file(&pids_file, 1003, 2003).expect("append new");
+    let after_append = std::fs::read_to_string(&pids_file).expect("read after append");
+    assert_eq!(after_append, "1002:2002\n1003:2003\n");
+}
+
+#[test]
+fn test_terminate_process_tree_ignores_invalid_or_self_pids() {
+    // Must cleanly no-op instead of attempting to kill init (PID 1 / 0) or current test process
+    llama_herd::launcher::terminate_process_tree(0);
+    llama_herd::launcher::terminate_process_tree(1);
+    llama_herd::launcher::terminate_process_tree(std::process::id());
+}
+
+#[test]
+fn test_is_expected_process_alive_rejects_unrelated_process_name() {
+    // Current process is the test binary, not "definitely-not-llama-herd-owner"
+    let alive = llama_herd::launcher::is_expected_process_alive(
+        std::process::id(),
+        &["definitely-not-llama-herd-owner"],
+    );
+    assert!(!alive);
+}
+
+#[test]
+fn test_router_threads_auto_negative_u64_guard_and_single_mode_variant_override() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let model = dir.path().join("demo.gguf");
+    std::fs::write(&model, b"GGUF").expect("gguf");
+    std::fs::write(
+        dir.path().join("demo.toml"),
+        "[llama-server-long]\nctx-size = -1\n[llama-herd.variant-overrides.base]\ntemp = 0.42\n",
+    )
+    .expect("toml");
+
+    let mut global = std::collections::HashMap::new();
+    global.insert("threads".to_owned(), serde_json::json!("auto"));
+    let router_args = llama_herd::launcher::build_router_launch_parameters(
+        std::path::Path::new("llama-server"),
+        &dir.path().join("models-preset.ini"),
+        &global,
+        8080,
+    );
+    // Should either omit -1 threads or preserve auto rather than converting "auto" to "-1"
+    assert!(!router_args.windows(2).any(|w| w == ["-t", "-1"]));
+
+    let assets = llama_herd::config::discover_assets(&model, dir.path());
+    let settings = llama_herd::config::UserSettings::default();
+    let single_args = llama_herd::launcher::build_launch_parameters(
+        std::path::Path::new("llama-server"),
+        &model,
+        &assets,
+        &settings,
+        &global,
+        8080,
+    );
+    assert!(!single_args.iter().any(|a| a == &u64::MAX.to_string()));
+    assert!(single_args.windows(2).any(|w| w == ["--temp", "0.42"]));
+}
+
+#[test]
+fn test_single_and_router_parity_kv_unified_ssl_port_and_ngram() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let model = dir.path().join("demo.gguf");
+    std::fs::write(&model, b"GGUF").expect("gguf");
+    std::fs::write(
+        dir.path().join("demo.toml"),
+        "[llama-server-long]\nkv-unified = false\nspec-type = \"ngram-simple\"\nspec-draft-n-max = 8\n",
+    )
+    .expect("toml");
+
+    let mut global = std::collections::HashMap::new();
+    global.insert("kv-unified".to_owned(), serde_json::json!(false));
+    global.insert(
+        "ssl-cert-file".to_owned(),
+        serde_json::json!("/tmp/cert.pem"),
+    );
+    // Deliberately omit ssl-key-file (or set to "none") to verify incomplete pair guard
+    global.insert("ssl-key-file".to_owned(), serde_json::json!("none"));
+
+    let router_args = llama_herd::launcher::build_router_launch_parameters(
+        std::path::Path::new("llama-server"),
+        &dir.path().join("models-preset.ini"),
+        &global,
+        8080,
+    );
+    assert!(
+        router_args.iter().any(|a| a == "--no-kv-unified"),
+        "router must emit --no-kv-unified when kv-unified = false: {router_args:?}"
+    );
+    assert!(
+        !router_args.iter().any(|a| a == "--ssl-cert-file"),
+        "incomplete SSL cert/key pair must not emit partial --ssl-cert-file: {router_args:?}"
+    );
+
+    let assets = llama_herd::config::discover_assets(&model, dir.path());
+    let settings = llama_herd::config::UserSettings::default();
+    let single_args = llama_herd::launcher::build_launch_parameters(
+        std::path::Path::new("llama-server"),
+        &model,
+        &assets,
+        &settings,
+        &global,
+        8080,
+    );
+    assert!(single_args.iter().any(|a| a == "--no-kv-unified"));
+    assert!(!single_args.iter().any(|a| a == "--ssl-cert-file"));
+    assert!(
+        single_args
+            .windows(2)
+            .any(|w| w == ["--spec-type", "ngram-simple"]),
+        "draftless ngram-simple spec-type must be emitted in Single Mode: {single_args:?}"
+    );
+    assert!(
+        single_args
+            .windows(2)
+            .any(|w| w == ["--spec-draft-n-max", "8"]),
+        "draftless spec-draft-n-max must be emitted in Single Mode: {single_args:?}"
+    );
+
+    assert!(llama_herd::launcher::resolve_port("0").is_err());
+    assert!(llama_herd::launcher::resolve_port_for_host("0", "0.0.0.0").is_err());
+}
+
+#[test]
+fn test_single_mode_total_layers_only_resolves_delta() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("gemma-31b.gguf");
+    std::fs::write(&model, b"GGUF").unwrap();
+
+    // Case 1: total-layers = 61 and ngl omitted -> launches with -ngl auto
+    std::fs::write(
+        dir.path().join("gemma-31b.toml"),
+        "[llama-herd]\ntotal-layers = 61\n",
+    )
+    .unwrap();
+    let assets_omitted = llama_herd::config::discover_assets(&model, dir.path());
+    let args_omitted = build_launch_parameters(
+        std::path::Path::new("llama-server"),
+        &model,
+        &assets_omitted,
+        &UserSettings::default(),
+        &HashMap::new(),
+        8080,
+    );
+    assert!(
+        args_omitted.windows(2).any(|w| w == ["-ngl", "auto"]),
+        "total-layers must not override omitted ngl: {args_omitted:?}"
+    );
+
+    // Case 2: total-layers = 61 and ngl = "auto" -> launches with -ngl auto
+    std::fs::write(
+        dir.path().join("gemma-31b.toml"),
+        "[llama-herd]\ntotal-layers = 61\n[llama-server-long]\nngl = \"auto\"\n",
+    )
+    .unwrap();
+    let assets_auto = llama_herd::config::discover_assets(&model, dir.path());
+    let args_auto = build_launch_parameters(
+        std::path::Path::new("llama-server"),
+        &model,
+        &assets_auto,
+        &UserSettings::default(),
+        &HashMap::new(),
+        8080,
+    );
+    assert!(
+        args_auto.windows(2).any(|w| w == ["-ngl", "auto"]),
+        "total-layers must not override ngl = \"auto\": {args_auto:?}"
+    );
+
+    // Case 3: total-layers = 61 and ngl = "--10" -> resolves 61 - 10 = 51
+    std::fs::write(
+        dir.path().join("gemma-31b.toml"),
+        "[llama-herd]\ntotal-layers = 61\n[llama-server-long]\nngl = \"--10\"\n",
+    )
+    .unwrap();
+    let assets_delta = llama_herd::config::discover_assets(&model, dir.path());
+    let args_delta = build_launch_parameters(
+        std::path::Path::new("llama-server"),
+        &model,
+        &assets_delta,
+        &UserSettings::default(),
+        &HashMap::new(),
+        8080,
+    );
+    assert!(
+        args_delta.windows(2).any(|w| w == ["-ngl", "51"]),
+        "total-layers must compute double-minus delta 61 - 10 = 51: {args_delta:?}"
+    );
+}
+
+#[test]
+fn test_device_flag_auto_omitted_and_none_emitted() -> TestResult {
+    let exe_path = PathBuf::from("llama-server");
+    let model_path = PathBuf::from("model.gguf");
+    let assets = ModelAssets {
+        config: HashMap::new(),
+        jinja_template: None,
+    };
+    let settings = UserSettings::default();
+
+    // 1. "auto" / "AUTO" / "all" / "" / multi-device: --device omitted for auto, is_single_gpu_device is false
+    for auto_val in ["auto", "AUTO"] {
+        let mut global = HashMap::new();
+        global.insert("device".to_owned(), serde_json::json!(auto_val));
+        assert!(
+            !llama_herd::launcher::is_single_gpu_device(&global),
+            "device={auto_val} must not be single-GPU"
+        );
+        let params =
+            build_launch_parameters(&exe_path, &model_path, &assets, &settings, &global, 8080);
+        assert!(
+            !params.iter().any(|p| p == "--device"),
+            "device={auto_val} must omit --device: {params:?}"
+        );
+    }
+
+    let mut multi_global = HashMap::new();
+    multi_global.insert("device".to_owned(), serde_json::json!("CUDA0,CUDA1"));
+    assert!(
+        !llama_herd::launcher::is_single_gpu_device(&multi_global),
+        "comma-separated device list must not be single-GPU"
+    );
+
+    let mut all_global = HashMap::new();
+    all_global.insert("device".to_owned(), serde_json::json!("all"));
+    assert!(
+        !llama_herd::launcher::is_single_gpu_device(&all_global),
+        "device=all must not be single-GPU"
+    );
+
+    // 2. "none": --device none IS emitted and auto_tensor_split is suppressed
+    let mut none_global = HashMap::new();
+    none_global.insert("device".to_owned(), serde_json::json!("none"));
+    assert!(
+        llama_herd::launcher::is_single_gpu_device(&none_global),
+        "device=none must suppress auto tensor split"
+    );
+    let none_params = build_launch_parameters(
+        &exe_path,
+        &model_path,
+        &assets,
+        &settings,
+        &none_global,
+        8080,
+    );
+    assert!(
+        none_params.windows(2).any(|w| w == ["--device", "none"]),
+        "device=none must emit --device none: {none_params:?}"
+    );
+    assert!(
+        !none_params.iter().any(|p| p == "--tensor-split"),
+        "device=none must suppress auto --tensor-split: {none_params:?}"
+    );
+
+    // 3. "CUDA0": --device CUDA0 IS emitted and auto_tensor_split is suppressed
+    let mut cuda0_global = HashMap::new();
+    cuda0_global.insert("device".to_owned(), serde_json::json!("CUDA0"));
+    assert!(
+        llama_herd::launcher::is_single_gpu_device(&cuda0_global),
+        "device=CUDA0 must suppress auto tensor split"
+    );
+    let cuda0_params = build_launch_parameters(
+        &exe_path,
+        &model_path,
+        &assets,
+        &settings,
+        &cuda0_global,
+        8080,
+    );
+    assert!(
+        cuda0_params.windows(2).any(|w| w == ["--device", "CUDA0"]),
+        "device=CUDA0 must emit --device CUDA0: {cuda0_params:?}"
+    );
+    assert!(
+        !cuda0_params.iter().any(|p| p == "--tensor-split"),
+        "device=CUDA0 must suppress auto --tensor-split: {cuda0_params:?}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_single_mode_mmproj_device_routing() -> TestResult {
+    let exe_path = PathBuf::from("llama-server");
+    let model_path = PathBuf::from("vision-model.gguf");
+    let empty_assets = ModelAssets {
+        config: HashMap::new(),
+        jinja_template: None,
+    };
+
+    let mut global_cuda1 = HashMap::new();
+    global_cuda1.insert("mmproj-device".to_owned(), serde_json::json!("CUDA1"));
+
+    // 1. settings.mmproj = Some(...) + global mmproj-device = "CUDA1" -> --mmproj-device CUDA1
+    let vision_settings = UserSettings {
+        mmproj: Some(PathBuf::from("mmproj-f16.gguf")),
+        ..UserSettings::default()
+    };
+    let params_global = build_launch_parameters(
+        &exe_path,
+        &model_path,
+        &empty_assets,
+        &vision_settings,
+        &global_cuda1,
+        8080,
+    );
+    assert!(
+        params_global
+            .windows(2)
+            .any(|w| w == ["--mmproj-device", "CUDA1"]),
+        "global mmproj-device must emit --mmproj-device CUDA1 when mmproj is active: {params_global:?}"
+    );
+
+    // 2. Model [llama-server-long] mmproj-device = "none" overrides global "CUDA1"
+    let mut model_long = serde_json::Map::new();
+    model_long.insert("mmproj-device".to_owned(), serde_json::json!("none"));
+    let mut model_cfg = HashMap::new();
+    model_cfg.insert(
+        "llama-server-long".to_owned(),
+        serde_json::Value::Object(model_long),
+    );
+    let model_assets = ModelAssets {
+        config: model_cfg,
+        jinja_template: None,
+    };
+    let params_model_override = build_launch_parameters(
+        &exe_path,
+        &model_path,
+        &model_assets,
+        &vision_settings,
+        &global_cuda1,
+        8080,
+    );
+    assert!(
+        params_model_override
+            .windows(2)
+            .any(|w| w == ["--mmproj-device", "none"]),
+        "model mmproj-device=none must override global CUDA1: {params_model_override:?}"
+    );
+    assert!(
+        !params_model_override.iter().any(|p| p == "CUDA1"),
+        "overridden global CUDA1 must not appear: {params_model_override:?}"
+    );
+
+    // 3. settings.override_params.mmproj_device overrides both model and global
+    let mut override_settings = vision_settings.clone();
+    override_settings.override_params.mmproj_device = Some("CUDA0".to_owned());
+    let params_user_override = build_launch_parameters(
+        &exe_path,
+        &model_path,
+        &model_assets,
+        &override_settings,
+        &global_cuda1,
+        8080,
+    );
+    assert!(
+        params_user_override
+            .windows(2)
+            .any(|w| w == ["--mmproj-device", "CUDA0"]),
+        "UserSettings override_params.mmproj_device=CUDA0 must override model and global: {params_user_override:?}"
+    );
+
+    // 3b. [llama-herd.variant-overrides.vision] mmproj-device overrides [llama-server-long] in Single Mode
+    let mut variant_vision_map = serde_json::Map::new();
+    variant_vision_map.insert("mmproj-device".to_owned(), serde_json::json!("Vulkan0"));
+    let mut variant_overrides_map = serde_json::Map::new();
+    variant_overrides_map.insert(
+        "vision".to_owned(),
+        serde_json::Value::Object(variant_vision_map),
+    );
+    let mut lh_map = serde_json::Map::new();
+    lh_map.insert(
+        "variant-overrides".to_owned(),
+        serde_json::Value::Object(variant_overrides_map),
+    );
+    let mut variant_cfg = model_assets.config.clone();
+    variant_cfg.insert("llama-herd".to_owned(), serde_json::Value::Object(lh_map));
+    let variant_assets = ModelAssets {
+        config: variant_cfg,
+        jinja_template: None,
+    };
+    let params_variant_override = build_launch_parameters(
+        &exe_path,
+        &model_path,
+        &variant_assets,
+        &vision_settings,
+        &global_cuda1,
+        8080,
+    );
+    assert!(
+        params_variant_override
+            .windows(2)
+            .any(|w| w == ["--mmproj-device", "Vulkan0"]),
+        "variant-overrides.vision mmproj-device must override model and global in Single Mode: {params_variant_override:?}"
+    );
+
+    // 3c. Empty override_params.mmproj_device inherits global rather than suppressing it
+    let mut empty_override_settings = vision_settings.clone();
+    empty_override_settings.override_params.mmproj_device = Some(String::new());
+    let params_empty_override = build_launch_parameters(
+        &exe_path,
+        &model_path,
+        &empty_assets,
+        &empty_override_settings,
+        &global_cuda1,
+        8080,
+    );
+    assert!(
+        params_empty_override
+            .windows(2)
+            .any(|w| w == ["--mmproj-device", "CUDA1"]),
+        "empty override_params.mmproj_device must inherit global CUDA1: {params_empty_override:?}"
+    );
+
+    // 4. mmproj-device = "auto" / "AUTO" omits --mmproj-device (even when overriding global "CUDA1")
+    for auto_val in ["auto", "AUTO"] {
+        let mut auto_global = HashMap::new();
+        auto_global.insert("mmproj-device".to_owned(), serde_json::json!(auto_val));
+        let params_auto = build_launch_parameters(
+            &exe_path,
+            &model_path,
+            &empty_assets,
+            &vision_settings,
+            &auto_global,
+            8080,
+        );
+        assert!(
+            !params_auto.iter().any(|p| p == "--mmproj-device"),
+            "global mmproj-device={auto_val} must omit --mmproj-device: {params_auto:?}"
+        );
+
+        let mut auto_override_settings = vision_settings.clone();
+        auto_override_settings.override_params.mmproj_device = Some(auto_val.to_owned());
+        let params_auto_override = build_launch_parameters(
+            &exe_path,
+            &model_path,
+            &empty_assets,
+            &auto_override_settings,
+            &global_cuda1,
+            8080,
+        );
+        assert!(
+            !params_auto_override.iter().any(|p| p == "--mmproj-device"),
+            "override mmproj-device={auto_val} must omit --mmproj-device: {params_auto_override:?}"
+        );
+    }
+
+    // 5. settings.mmproj = None omits --mmproj-device even if global & model set it
+    let non_vision_settings = UserSettings {
+        mmproj: None,
+        ..UserSettings::default()
+    };
+    let params_no_mmproj = build_launch_parameters(
+        &exe_path,
+        &model_path,
+        &model_assets,
+        &non_vision_settings,
+        &global_cuda1,
+        8080,
+    );
+    assert!(
+        !params_no_mmproj.iter().any(|p| p == "--mmproj-device"),
+        "--mmproj-device must not be emitted when settings.mmproj is None: {params_no_mmproj:?}"
+    );
+
+    // 6. Uppercase/mixed-case "NONE" normalizes to lowercase "none" for both --device and --mmproj-device
+    let mut global_upper_none = HashMap::new();
+    global_upper_none.insert("device".to_owned(), serde_json::json!("NONE"));
+    global_upper_none.insert("mmproj-device".to_owned(), serde_json::json!("None"));
+    let params_upper_none = build_launch_parameters(
+        &exe_path,
+        &model_path,
+        &empty_assets,
+        &vision_settings,
+        &global_upper_none,
+        8080,
+    );
+    assert!(
+        params_upper_none
+            .windows(2)
+            .any(|w| w == ["--device", "none"]),
+        "device='NONE' must normalize to lowercase 'none': {params_upper_none:?}"
+    );
+    assert!(
+        params_upper_none
+            .windows(2)
+            .any(|w| w == ["--mmproj-device", "none"]),
+        "mmproj-device='None' must normalize to lowercase 'none': {params_upper_none:?}"
+    );
+
+    // 7. clear_mmproj_device clears TOML model mmproj-device so launch falls back to global_config
+    let mut global_none = HashMap::new();
+    global_none.insert("mmproj-device".to_owned(), serde_json::json!("none"));
+    let clear_settings = UserSettings {
+        mmproj: Some(PathBuf::from("mmproj.gguf")),
+        clear_mmproj_device: true,
+        ..UserSettings::default()
+    };
+    let params_cleared = build_launch_parameters(
+        &exe_path,
+        &model_path,
+        &model_assets,
+        &clear_settings,
+        &global_none,
+        8080,
+    );
+    assert!(
+        params_cleared
+            .windows(2)
+            .any(|w| w == ["--mmproj-device", "none"]),
+        "clear_mmproj_device must strip model TOML mmproj-device and fall back to global 'none': {params_cleared:?}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_router_mode_cli_omits_mmproj_device_and_respects_device_none() -> TestResult {
+    let exe_path = PathBuf::from("llama-server");
+    let preset_path = PathBuf::from("/models/models-preset.ini");
+
+    let mut global_config = HashMap::new();
+    global_config.insert("mmproj-device".to_owned(), serde_json::json!("CUDA1"));
+    global_config.insert("device".to_owned(), serde_json::json!("none"));
+
+    let router_params =
+        build_router_launch_parameters(&exe_path, &preset_path, &global_config, 8080);
+
+    assert!(
+        router_params.windows(2).any(|w| w == ["--device", "none"]),
+        "router mode must emit --device none when device=none: {router_params:?}"
+    );
+    assert!(
+        !router_params.iter().any(|p| p == "--mmproj-device"),
+        "router mode CLI must never emit --mmproj-device: {router_params:?}"
+    );
+    assert!(
+        !router_params.iter().any(|p| p == "--tensor-split"),
+        "router mode with device=none must suppress auto --tensor-split: {router_params:?}"
+    );
+
+    let mut global_auto = HashMap::new();
+    global_auto.insert("mmproj-device".to_owned(), serde_json::json!("CUDA1"));
+    global_auto.insert("device".to_owned(), serde_json::json!("AUTO"));
+    let router_auto = build_router_launch_parameters(&exe_path, &preset_path, &global_auto, 8080);
+    assert!(
+        !router_auto.iter().any(|p| p == "--device"),
+        "router mode with device=AUTO must omit --device: {router_auto:?}"
+    );
+    assert!(
+        !router_auto.iter().any(|p| p == "--mmproj-device"),
+        "router mode CLI must never emit --mmproj-device: {router_auto:?}"
+    );
 
     Ok(())
 }

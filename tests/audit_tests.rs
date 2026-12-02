@@ -162,6 +162,22 @@ fn test_safe_values_robustness() {
     ])));
     assert!(!is_safe_value(&json!(["127.0.0.1", "--evil-flag"])));
     assert!(!is_safe_value(&json!({ "some_key": "some_value" }))); // Objects are not allowed
+
+    // 5. Reject Null, malformed negative numbers, shell metacharacters, and control chars
+    assert!(!is_safe_value(&serde_json::Value::Null));
+    assert!(!is_safe_value(&json!("-.")));
+    assert!(!is_safe_value(&json!("-1.2.3")));
+    assert!(!is_safe_value(&json!("-nan")));
+    assert!(!is_safe_value(&json!("-inf")));
+    assert!(!is_safe_value(&json!("abc;id")));
+    assert!(!is_safe_value(&json!("abc|cat")));
+    assert!(!is_safe_value(&json!("abc&bg")));
+    assert!(!is_safe_value(&json!("abc`id`")));
+    assert!(!is_safe_value(&json!("abc$USER")));
+    assert!(!is_safe_value(&json!("abc<in")));
+    assert!(!is_safe_value(&json!("abc>out")));
+    assert!(!is_safe_value(&json!("abc\r\n--evil")));
+    assert!(!is_safe_value(&json!("abc\0def")));
 }
 
 #[test]

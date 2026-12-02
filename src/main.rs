@@ -8,7 +8,6 @@ use llama_herd::{config, discovery, launcher, tui};
 
 use std::collections::HashMap;
 
-#[allow(clippy::exit)]
 fn show_help() {
     println!(concat!(
         "🦙 LLAMA-HERD ",
@@ -19,7 +18,8 @@ fn show_help() {
         "  llama-herd [options]\n\n",
         "Options:\n",
         "  -h, --help     Show this help documentation.\n",
-        "  --ini          Generate models-preset.ini dynamically inside the models directory and exit.\n\n",
+        "  --ini          Generate models-preset.ini dynamically inside the models directory and exit.\n",
+        "  --router       Launch the TUI and immediately start Router Mode.\n\n",
         "Configuration (config.toml):\n",
         "  Configuration is stored in a platform-specific directory:\n",
         "  - Unix: ~/.config/llama-herd/config.toml\n",
@@ -29,29 +29,28 @@ fn show_help() {
         "Global Settings in config.toml:\n",
         "  host = \"127.0.0.1\"      # Host IP to bind the server\n",
         "  port = 9931             # Port to listen on\n",
-        "  flash_attn = \"auto\"     # Enable flash attention (\"auto\", \"1\", \"0\")\n",
-        "  cache_type_k = \"f16\"    # KV cache key quantization (\"f16\", \"q8_0\", etc.)\n",
-        "  cache_type_v = \"f16\"    # KV cache value quantization (\"f16\", \"q8_0\", etc.)\n",
-        "  kv_unified = true       # Enable unified KV cache (\"true\", \"false\")\n",
-        "  models_max = 1          # Max active models loaded concurrently in Router Mode\n",
-        "  batch_size = 2048       # Prompt processing batch size (-b)\n",
-        "  ubatch_size = 512       # Prompt processing micro-batch size (-ub)\n",
+        "  flash-attn = \"auto\"     # Enable flash attention (\"auto\", \"1\", \"0\")\n",
+        "  cache-type-k = \"f16\"    # KV cache key quantization (\"f16\", \"q8_0\", etc.)\n",
+        "  cache-type-v = \"f16\"    # KV cache value quantization (\"f16\", \"q8_0\", etc.)\n",
+        "  kv-unified = true       # Enable unified KV cache (\"true\", \"false\")\n",
+        "  models-max = 1          # Max active models loaded concurrently in Router Mode\n",
+        "  batch-size = 2048       # Prompt processing batch size (-b)\n",
+        "  ubatch-size = 512       # Prompt processing micro-batch size (-ub)\n",
         "  threads = -1            # Explicit CPU thread count override (-t), -1 = auto\n",
-        "  api_key = \"disabled\"    # API key for authorization (\"disabled\" or key)\n",
+        "  api-key = \"disabled\"    # API key for authorization (\"disabled\" or key)\n",
         "  metrics = false         # Enable Prometheus metrics endpoint (\"true\", \"false\")\n",
         "  ui = true               # Global Web UI enablement toggle\n"
     ));
-
-    std::process::exit(0);
 }
 
-#[allow(clippy::exit, clippy::too_many_lines)]
-fn main() {
+#[allow(clippy::too_many_lines)]
+fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    let (should_show_help, generate_ini) = config::parse_args(&args);
+    let cli = config::parse_cli_args(&args);
 
-    if should_show_help {
+    if cli.show_help {
         show_help();
+        return std::process::ExitCode::SUCCESS;
     }
 
     let lh_dir = config::get_llama_herd_dir();
@@ -67,20 +66,20 @@ fn main() {
                 eprintln!(
                     "CRITICAL: Failed to load config.toml: {e}. Aborting to prevent unsafe defaults."
                 );
-                std::process::exit(1);
+                return std::process::ExitCode::FAILURE;
             }
         }
     } else {
         HashMap::new()
     };
 
-    if generate_ini {
-        let models_dir = config::resolve_models_dir(&global_config).unwrap_or_else(|| {
+    if cli.generate_ini {
+        let Some(models_dir) = config::resolve_models_dir(&global_config) else {
             eprintln!(
                 "CRITICAL: Failed to resolve models directory. Please set 'models-dir' in config.toml or run the setup wizard."
             );
-            std::process::exit(1);
-        });
+            return std::process::ExitCode::FAILURE;
+        };
         let models_dir = std::path::absolute(&models_dir).unwrap_or(models_dir);
         let preset_ini_path = models_dir.join("models-preset.ini");
 
@@ -88,13 +87,13 @@ fn main() {
             discovery::generate_presets_ini(&models_dir, &preset_ini_path, &global_config)
         {
             eprintln!("CRITICAL: Failed to generate presets configuration: {e}.");
-            std::process::exit(1);
+            return std::process::ExitCode::FAILURE;
         }
         println!(
             "Generated presets configuration at '{}'",
             preset_ini_path.to_string_lossy()
         );
-        std::process::exit(0);
+        return std::process::ExitCode::SUCCESS;
     }
 
     let (server_exe, models_dir, global_config) = if let (Some(exe), Some(dir)) = (
@@ -102,15 +101,20 @@ fn main() {
         config::resolve_models_dir(&global_config),
     ) {
         (exe, dir, global_config)
+    } else if let Some(res) = llama_herd::setup::run_wizard(&lh_dir, global_config) {
+        res
     } else {
-        llama_herd::setup::run_wizard(&lh_dir, global_config).unwrap_or_else(|| {
-            eprintln!(
-                "Setup cancelled or failed. Please configure 'config.toml' manually or run the wizard again."
-            );
-            std::process::exit(0);
-        })
+        eprintln!(
+            "Setup cancelled or failed. Please configure 'config.toml' manually or run the wizard again."
+        );
+        return std::process::ExitCode::FAILURE;
     };
 
+    let server_exe = if server_exe.is_relative() {
+        std::path::absolute(&server_exe).unwrap_or(server_exe)
+    } else {
+        server_exe
+    };
     let models_dir = std::path::absolute(&models_dir).unwrap_or(models_dir);
 
     let preset_ini_path = models_dir.join("models-preset.ini");
@@ -121,7 +125,7 @@ fn main() {
     // Dynamically scan model directories and generate settings
     if let Err(e) = discovery::generate_presets_ini(&models_dir, &preset_ini_path, &global_config) {
         eprintln!("CRITICAL: Failed to generate presets configuration: {e}.");
-        std::process::exit(1);
+        return std::process::ExitCode::FAILURE;
     }
 
     // Retrieve active presets list
@@ -131,7 +135,7 @@ fn main() {
             let hidden_presets = discovery::discover_hidden_presets(&models_dir);
             if hidden_presets.is_empty() {
                 eprintln!("Error: No valid presets discovered in models-preset.ini.");
-                std::process::exit(1);
+                return std::process::ExitCode::FAILURE;
             }
             (hidden_presets, true)
         } else {
@@ -165,12 +169,13 @@ fn main() {
         app_state.rebuild_grouped_models();
     }
 
-    if let Err(err) = tui::run_tui(app_state) {
+    if let Err(err) = tui::run_tui_with_options(app_state, cli.start_router) {
         eprintln!("TUI Error: {err}");
         launcher::kill_existing_servers();
-        std::process::exit(1);
+        return std::process::ExitCode::FAILURE;
     }
 
     // Clean up server on normal exit
     launcher::kill_existing_servers();
+    std::process::ExitCode::SUCCESS
 }

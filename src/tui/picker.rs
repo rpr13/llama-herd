@@ -136,6 +136,18 @@ impl FilePicker {
                     self.selected_index = 0;
                 }
             }
+            KeyCode::PageUp if !self.entries.is_empty() => {
+                self.selected_index = self.selected_index.saturating_sub(10);
+            }
+            KeyCode::PageDown if !self.entries.is_empty() => {
+                self.selected_index = (self.selected_index + 10).min(self.entries.len() - 1);
+            }
+            KeyCode::Home if !self.entries.is_empty() => {
+                self.selected_index = 0;
+            }
+            KeyCode::End if !self.entries.is_empty() => {
+                self.selected_index = self.entries.len() - 1;
+            }
             KeyCode::Backspace => {
                 #[cfg(target_os = "windows")]
                 {
@@ -157,10 +169,7 @@ impl FilePicker {
                 }
             }
             KeyCode::Enter => {
-                if self.entries.is_empty() {
-                    return None;
-                }
-                let selected = &self.entries[self.selected_index];
+                let selected = self.entries.get(self.selected_index)?;
 
                 if selected.name == ".[Select current directory]" {
                     if is_empty {
@@ -257,7 +266,7 @@ impl FilePicker {
                 let is_selected = i == self.selected_index;
                 let style = if is_selected {
                     Style::default()
-                        .fg(theme.bg)
+                        .fg(theme.selection_fg)
                         .bg(theme.selection)
                         .add_modifier(Modifier::BOLD)
                 } else {
@@ -292,7 +301,9 @@ impl FilePicker {
             .collect();
 
         let mut list_state = ListState::default();
-        list_state.select(Some(self.selected_index));
+        if !self.entries.is_empty() {
+            list_state.select(Some(self.selected_index.min(self.entries.len() - 1)));
+        }
 
         let list = List::new(items);
         f.render_stateful_widget(list, chunks[2], &mut list_state);

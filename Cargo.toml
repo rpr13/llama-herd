@@ -1,6 +1,6 @@
 [package]
 name = "llama-herd"
-version = "1.0.22"
+version = "1.0.23"
 keywords = ["llama", "tui", "cli", "llama-server", "orchestrator"]
 categories = ["command-line-utilities", "development-tools"]
 edition = "2024"
@@ -8,14 +8,16 @@ rust-version = "1.99"
 description = "A native Rust TUI and CLI companion for orchestrating, pairing, and routing local LLM services driven by llama.cpp's llama-server."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/rpr13/llama-herd"
-homepage = "https://github.com/rpr13/llama-herd"
 readme = "README.md"
 exclude = [
     "/.antigravitycli",
     "/target",
     "/.idea",
     "/.git",
-    "/.github"
+    "/.github",
+    "/.cargo",
+    ".cargo/**",
+    ".superpowers/**"
 ]
 
 [dependencies]
@@ -28,6 +30,7 @@ regex = "1.13.1"
 toml = "1.2.0"
 sysinfo = "0.40.1"
 thiserror = "2"
+native-tls = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

@@ -6,11 +6,11 @@ LlamaHerd uses a Hybrid Theme System that combines a **Functional Palette** with
 
 ## 🎨 Built-in Theme Presets
 
-LlamaHerd ships with 8 truly free, permissively-licensed (MIT / Apache 2.0) built-in theme presets, plus support for a fully custom `theme.toml`:
+LlamaHerd ships with 8 truly free, permissively-licensed (MIT / Apache 2.0) built-in theme presets, plus support for a fully custom `theme.toml` (total of 9 theme options in `ThemePreset::all()`):
 
 | Preset Name | Config ID | License | Description |
 | :--- | :--- | :--- | :--- |
-| **Default** | `default` | MIT | Borderless Simple clean terminal styling with native transparent background. |
+| **Default** | `default` | MIT | Borderless Simple clean terminal styling with native transparent background (`bg = Color::Reset`, `fg = Color::Reset`) for contrast on both dark and light terminals. |
 | **Gruvbox Dark** | `gruvbox-dark` | MIT | Community Retro Groove aesthetic with warm, earthy tones and `#282828` background. |
 | **VS Code Dark+** | `vscode-dark` | MIT | Visual Studio Code modern dark palette with `#1e1e1e` background and blue accents. |
 | **IntelliJ Dark** | `intellij-dark` | Apache 2.0 | JetBrains Darcula IDE dark theme with `#2b2b2b` background and teal/purple accents. |
@@ -67,7 +67,7 @@ Server health states and badges dynamically inherit their colors from semantic p
 - **`HEALTHY`**: Styled with `success` color.
 - **`LOADING`**: Styled with `accent` color.
 - **`UNHEALTHY` / `RECOVERING` / `ERROR`**: Styled with `error` color (`RECOVERING` is also bolded).
-- **`STOPPED`**: Styled with `secondary` color.
+- **`STOPPED` / `OFFLINE`**: Styled with `secondary` color.
 
 ---
 
@@ -97,4 +97,4 @@ show-emojis = true
 border-type = "plain" # "plain", "rounded", "double", "thick"
 ```
 
-*Note: Colors support standard terminal color names (e.g., "light-blue", "black"), transparency aliases ("reset", "default", "none", "transparent"), hex codes (e.g., "#00ffff" or "#0ff"), and RGB/indexed formats (e.g., "rgb(20, 20, 20)", "indexed(234)").*
+*Note: Colors support standard terminal color names (e.g., "light-blue", "black"), transparency aliases ("reset", "default", "none", "transparent"), hex codes (e.g., "#00ffff" or "#0ff"), and RGB/indexed formats (e.g., "rgb(20, 20, 20)", "indexed(234)"). Setting `show-emojis = false` disables emoji icons consistently across tabs, option selectors, validation errors, settings hints, and the setup wizard (which also loads the active `config.toml` theme).*

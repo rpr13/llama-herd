@@ -199,3 +199,72 @@ fn test_parse_active_model() {
     let line3 = "Some other server log message";
     assert!(parse_active_model(line3).is_none());
 }
+
+#[test]
+fn test_parse_nvidia_smi_memory() {
+    use llama_herd::tui::logs::parse_nvidia_smi_memory;
+
+    let sample_csv = "1024, 8192\n2048, 16384";
+    let (used, total) = parse_nvidia_smi_memory(sample_csv).unwrap();
+    assert_eq!(used, 3072);
+    assert_eq!(total, 24576);
+
+    assert!(parse_nvidia_smi_memory("").is_none());
+    assert!(parse_nvidia_smi_memory("invalid, data").is_none());
+}
+
+#[test]
+fn test_parse_rocm_smi_memory() {
+    use llama_herd::tui::logs::parse_rocm_smi_memory;
+
+    let sample_rocm = "\
+GPU[0] : GPU ID: 0x73ff
+GPU[0] : Card series: AMD Radeon RX 7900 XTX
+GPU[0] : VRAM Total Memory (B): 25752961024
+GPU[0] : VRAM Total Used Memory (B): 4294967296
+";
+    let (used, total) = parse_rocm_smi_memory(sample_rocm).unwrap();
+    assert!(total > 20000);
+    assert!(used > 3000);
+
+    assert!(parse_rocm_smi_memory("").is_none());
+}
+
+#[test]
+fn test_parse_sysfs_drm_vram() {
+    use llama_herd::tui::logs::parse_sysfs_drm_vram;
+    use tempfile::tempdir;
+
+    let dir = tempdir().unwrap();
+    let card0_device = dir.path().join("card0").join("device");
+    std::fs::create_dir_all(&card0_device).unwrap();
+
+    // 2 GB used, 8 GB total in bytes
+    let used_bytes = 2u64 * 1024 * 1024 * 1024;
+    let total_bytes = 8u64 * 1024 * 1024 * 1024;
+
+    std::fs::write(
+        card0_device.join("mem_info_vram_used"),
+        used_bytes.to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        card0_device.join("mem_info_vram_total"),
+        total_bytes.to_string(),
+    )
+    .unwrap();
+
+    let (used_mib, total_mib) = parse_sysfs_drm_vram(dir.path()).unwrap();
+    assert_eq!(used_mib, 2048);
+    assert_eq!(total_mib, 8192);
+
+    // Empty dir should return None
+    let empty_dir = tempdir().unwrap();
+    assert!(parse_sysfs_drm_vram(empty_dir.path()).is_none());
+}
+
+#[test]
+fn test_vram_backend_disabled() {
+    use llama_herd::tui::logs::{VramBackend, query_vram_from_backend};
+    assert_eq!(query_vram_from_backend(VramBackend::Disabled), None);
+}

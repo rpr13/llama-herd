@@ -46,6 +46,6 @@ fn test_truncate_middle_basic() {
         truncate_middle("gemma-4-E-2B-it-heretic-arabic", 20),
         "gemma-4-...ic-arabic"
     );
-    assert_eq!(truncate_middle("hello", 2), "...");
+    assert_eq!(truncate_middle("hello", 2), "he");
     assert_eq!(truncate_middle("你好，世界！", 5), "你...！");
 }

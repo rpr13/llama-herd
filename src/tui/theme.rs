@@ -18,6 +18,8 @@ pub struct Theme {
     pub error: Color,
     /// Color for selection highlights.
     pub selection: Color,
+    /// Contrasting foreground color for selected items.
+    pub selection_fg: Color,
     /// Background color.
     pub bg: Color,
     /// Foreground color.
@@ -128,7 +130,7 @@ impl ThemePreset {
                 "The timeless dark syntax theme from Atom editor featuring balanced blues, purples, greens, and soft stone gray."
             }
             Self::Custom => {
-                "User-defined color palette loaded directly from %APPDATA%\\llama-herd\\theme.toml."
+                "User-defined color palette loaded from theme.toml in your llama-herd config directory."
             }
         }
     }
@@ -178,6 +180,7 @@ impl ThemePreset {
                 success: Color::Rgb(0xb8, 0xbb, 0x26),
                 error: Color::Rgb(0xfb, 0x49, 0x34),
                 selection: Color::Rgb(0xd3, 0x86, 0x9b),
+                selection_fg: Color::Rgb(0x28, 0x28, 0x28),
                 bg: Color::Rgb(0x28, 0x28, 0x28),
                 fg: Color::Rgb(0xeb, 0xdb, 0xb2),
                 header_bg: Color::Rgb(0x32, 0x30, 0x2f),
@@ -192,6 +195,7 @@ impl ThemePreset {
                 success: Color::Rgb(0x6a, 0x99, 0x55),
                 error: Color::Rgb(0xf4, 0x47, 0x47),
                 selection: Color::Rgb(0xc5, 0x86, 0xc0),
+                selection_fg: Color::Rgb(0x1e, 0x1e, 0x1e),
                 bg: Color::Rgb(0x1e, 0x1e, 0x1e),
                 fg: Color::Rgb(0xd4, 0xd4, 0xd4),
                 header_bg: Color::Rgb(0x25, 0x25, 0x26),
@@ -206,6 +210,7 @@ impl ThemePreset {
                 success: Color::Rgb(0x62, 0x97, 0x55),
                 error: Color::Rgb(0xff, 0x6b, 0x68),
                 selection: Color::Rgb(0x98, 0x76, 0xaa),
+                selection_fg: Color::Rgb(0x2b, 0x2b, 0x2b),
                 bg: Color::Rgb(0x2b, 0x2b, 0x2b),
                 fg: Color::Rgb(0xa9, 0xb7, 0xc6),
                 header_bg: Color::Rgb(0x31, 0x33, 0x35),
@@ -220,6 +225,7 @@ impl ThemePreset {
                 success: Color::Rgb(0xa6, 0xe3, 0xa1),
                 error: Color::Rgb(0xf3, 0x8b, 0xa8),
                 selection: Color::Rgb(0xcb, 0xa6, 0xf7),
+                selection_fg: Color::Rgb(0x1e, 0x1e, 0x2e),
                 bg: Color::Rgb(0x1e, 0x1e, 0x2e),
                 fg: Color::Rgb(0xcd, 0xd6, 0xf4),
                 header_bg: Color::Rgb(0x18, 0x18, 0x25),
@@ -234,6 +240,7 @@ impl ThemePreset {
                 success: Color::Rgb(0x9e, 0xce, 0x6a),
                 error: Color::Rgb(0xf7, 0x76, 0x8e),
                 selection: Color::Rgb(0xbb, 0x9a, 0xf7),
+                selection_fg: Color::Rgb(0x1a, 0x1b, 0x26),
                 bg: Color::Rgb(0x1a, 0x1b, 0x26),
                 fg: Color::Rgb(0xc0, 0xca, 0xf5),
                 header_bg: Color::Rgb(0x16, 0x16, 0x1e),
@@ -248,6 +255,7 @@ impl ThemePreset {
                 success: Color::Rgb(0xa3, 0xbe, 0x8c),
                 error: Color::Rgb(0xbf, 0x61, 0x6a),
                 selection: Color::Rgb(0xb4, 0x8e, 0xad),
+                selection_fg: Color::Rgb(0x2e, 0x34, 0x40),
                 bg: Color::Rgb(0x2e, 0x34, 0x40),
                 fg: Color::Rgb(0xec, 0xef, 0xf4),
                 header_bg: Color::Rgb(0x24, 0x29, 0x33),
@@ -262,6 +270,7 @@ impl ThemePreset {
                 success: Color::Rgb(0x98, 0xc3, 0x79),
                 error: Color::Rgb(0xe0, 0x6c, 0x75),
                 selection: Color::Rgb(0xc6, 0x78, 0xdd),
+                selection_fg: Color::Rgb(0x28, 0x2c, 0x34),
                 bg: Color::Rgb(0x28, 0x2c, 0x34),
                 fg: Color::Rgb(0xab, 0xb2, 0xbf),
                 header_bg: Color::Rgb(0x21, 0x25, 0x2b),
@@ -314,6 +323,8 @@ pub struct PaletteConfig {
     pub error: Option<String>,
     /// Selection highlight color string.
     pub selection: Option<String>,
+    /// Selection foreground color string.
+    pub selection_fg: Option<String>,
     /// Background color string.
     pub bg: Option<String>,
     /// Foreground color string.
@@ -343,8 +354,9 @@ impl Default for Theme {
             success: Color::Green,
             error: Color::Red,
             selection: Color::Magenta,
+            selection_fg: Color::Black,
             bg: Color::Reset,
-            fg: Color::White,
+            fg: Color::Reset,
             header_bg: Color::Reset,
             footer_bg: Color::Reset,
             show_emojis: true,
@@ -397,6 +409,14 @@ impl Theme {
             }
             if let Some(c) = palette.bg.as_deref().and_then(parse_color) {
                 theme.bg = c;
+                if c != Color::Reset {
+                    theme.selection_fg = c;
+                }
+            }
+            if let Some(c) = palette.selection_fg.as_deref().and_then(parse_color)
+                && c != Color::Reset
+            {
+                theme.selection_fg = c;
             }
             if let Some(c) = palette.fg.as_deref().and_then(parse_color) {
                 theme.fg = c;
@@ -422,13 +442,16 @@ impl Theme {
     }
 }
 
-fn parse_color(s: &str) -> Option<Color> {
+/// Parses a color name, `rgb(r, g, b)`, `indexed(n)`/`color(n)`, or hex color string into a [`Color`].
+#[must_use]
+pub fn parse_color(s: &str) -> Option<Color> {
     let s = s.trim();
     if s.is_empty() {
         return None;
     }
 
-    match s.to_lowercase().as_str() {
+    let lower = s.to_ascii_lowercase();
+    match lower.as_str() {
         "black" => Some(Color::Black),
         "red" => Some(Color::Red),
         "green" => Some(Color::Green),
@@ -447,16 +470,18 @@ fn parse_color(s: &str) -> Option<Color> {
         "light-cyan" | "light_cyan" => Some(Color::LightCyan),
         "reset" | "default" | "none" | "transparent" => Some(Color::Reset),
         _ => {
-            if (s.starts_with("indexed(") || s.starts_with("color(")) && s.ends_with(')') {
-                let start = if s.starts_with("indexed(") { 8 } else { 6 };
-                let num_str = &s[start..s.len() - 1];
+            if (lower.starts_with("indexed(") || lower.starts_with("color("))
+                && lower.ends_with(')')
+            {
+                let start = if lower.starts_with("indexed(") { 8 } else { 6 };
+                let num_str = lower[start..lower.len() - 1].trim();
                 if let Ok(n) = num_str.parse::<u8>() {
                     return Some(Color::Indexed(n));
                 }
             }
 
-            if s.starts_with("rgb(") && s.ends_with(')') {
-                let inner = &s[4..s.len() - 1];
+            if lower.starts_with("rgb(") && lower.ends_with(')') {
+                let inner = &lower[4..lower.len() - 1];
                 let parts: Vec<&str> = inner.split(',').collect();
                 if parts.len() == 3 {
                     let r = parts[0].trim().parse::<u8>().ok()?;
@@ -466,7 +491,7 @@ fn parse_color(s: &str) -> Option<Color> {
                 }
             }
 
-            let hex = s.strip_prefix('#').unwrap_or(s);
+            let hex = lower.strip_prefix('#').unwrap_or(&lower);
             if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
                 return None;
             }
@@ -547,6 +572,7 @@ mod tests {
     fn test_theme_default_transparency() {
         let theme = Theme::default();
         assert_eq!(theme.bg, Color::Reset);
+        assert_eq!(theme.fg, Color::Reset);
         assert_eq!(theme.header_bg, Color::Reset);
         assert_eq!(theme.footer_bg, Color::Reset);
     }

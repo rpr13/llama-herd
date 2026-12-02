@@ -421,19 +421,19 @@ gpu-layers-draft = 10
 
     assert_eq!(grouped.variants[0].variant, ModelVariant::Base);
     assert_eq!(grouped.variants[0].preset_name, "test-preset");
-    assert_eq!(grouped.variants[0].preset_index, 0);
+    assert_eq!(grouped.variants[0].preset_index, Some(0));
 
     assert_eq!(grouped.variants[1].variant, ModelVariant::Draft);
     assert_eq!(grouped.variants[1].preset_name, "test-preset-draft");
-    assert_eq!(grouped.variants[1].preset_index, 1);
+    assert_eq!(grouped.variants[1].preset_index, Some(1));
 
     assert_eq!(grouped.variants[2].variant, ModelVariant::Vision);
     assert_eq!(grouped.variants[2].preset_name, "test-preset-vision");
-    assert_eq!(grouped.variants[2].preset_index, 2);
+    assert_eq!(grouped.variants[2].preset_index, Some(2));
 
     assert_eq!(grouped.variants[3].variant, ModelVariant::DraftVision);
     assert_eq!(grouped.variants[3].preset_name, "test-preset-draft-vision");
-    assert_eq!(grouped.variants[3].preset_index, 3);
+    assert_eq!(grouped.variants[3].preset_index, Some(3));
 
     // Initial preset_index should match the base variant
     assert_eq!(state.preset_index, 0);
@@ -1030,4 +1030,147 @@ model = test-model.gguf
         settings2.model_alias,
         Some("My Custom Display Name".to_string())
     );
+}
+
+#[test]
+fn test_dashboard_param_enum_bijection_and_wrapping() {
+    use llama_herd::tui::app::DashboardParam;
+
+    assert_eq!(DashboardParam::COUNT, 34);
+
+    for idx in 0..DashboardParam::COUNT {
+        let param = DashboardParam::from_index(idx)
+            .unwrap_or_else(|| panic!("Expected param for index {idx}"));
+        assert_eq!(param.to_index(), idx);
+        assert!(param.to_table_row_index() > 0);
+    }
+
+    assert_eq!(DashboardParam::MmprojDevice.to_index(), 8);
+    assert_eq!(DashboardParam::MmprojDevice.to_table_row_index(), 12);
+    assert_eq!(DashboardParam::NCpuMoe.to_table_row_index(), 13);
+
+    assert!(DashboardParam::from_index(DashboardParam::COUNT).is_none());
+    assert!(DashboardParam::from_index(99).is_none());
+
+    assert_eq!(DashboardParam::next_index(0), 1);
+    assert_eq!(DashboardParam::next_index(33), 0);
+
+    assert_eq!(DashboardParam::prev_index(0), 33);
+    assert_eq!(DashboardParam::prev_index(1), 0);
+}
+
+#[test]
+fn test_router_sync_state_detection_and_reset() {
+    use llama_herd::tui::app::RouterSyncState;
+    use std::path::Path;
+
+    let dir = tempdir().unwrap();
+    let models_dir = dir.path().join("models");
+    fs::create_dir(&models_dir).unwrap();
+
+    let model_path = models_dir.join("model-a.gguf");
+    fs::write(&model_path, "dummy").unwrap();
+
+    let preset_path = dir.path().join("models-preset.ini");
+    fs::write(&preset_path, "[*]\n\n[model-a]\nmodel = model-a.gguf\n").unwrap();
+
+    let presets = vec![("model-a".to_string(), model_path.clone())];
+    let global_config = HashMap::new();
+    let server_exe = PathBuf::from("llama-server");
+
+    let mut state = AppState::new(
+        presets,
+        models_dir.clone(),
+        preset_path.clone(),
+        global_config,
+        server_exe,
+        llama_herd::tui::theme::Theme::default(),
+    );
+
+    // Initial state is Synced
+    assert_eq!(state.router_sync_state, RouterSyncState::Synced);
+
+    // If router is active and presets are regenerated, router_sync_state transitions to NeedsRestart
+    state.is_router_mode = true;
+    let dummy_params = if cfg!(target_os = "windows") {
+        vec![
+            "cmd".to_owned(),
+            "/c".to_owned(),
+            "exit".to_owned(),
+            "0".to_owned(),
+        ]
+    } else {
+        vec!["true".to_owned()]
+    };
+    if let Ok(server) =
+        llama_herd::tui::ActiveServer::spawn(&dummy_params, Path::new("."), None, None)
+    {
+        state.active_server = Some(server);
+    }
+
+    // Add a new model to models_dir
+    let model_b = models_dir.join("model-b.gguf");
+    fs::write(&model_b, "dummy2").unwrap();
+
+    state.regenerate_and_reload_presets().unwrap();
+    if state.active_server.is_some() {
+        assert_eq!(state.router_sync_state, RouterSyncState::NeedsRestart);
+    }
+
+    // Resetting/reloading router sets state back to Synced
+    state.router_sync_state = RouterSyncState::Synced;
+    assert_eq!(state.router_sync_state, RouterSyncState::Synced);
+
+    if let Some(mut server) = state.active_server.take() {
+        server.kill();
+    }
+}
+
+#[test]
+fn test_load_preset_keeps_auto_ngl_when_total_layers_set() {
+    let dir = tempdir().unwrap();
+    let models_dir = dir.path().join("models");
+    fs::create_dir(&models_dir).unwrap();
+
+    let model_a = models_dir.join("model-a.gguf");
+    fs::write(&model_a, "dummy").unwrap();
+    fs::write(
+        models_dir.join("model-a.toml"),
+        "[llama-herd]\ntotal-layers = 61\n[llama-server-long]\nctx-size = \"64k\"\n",
+    )
+    .unwrap();
+
+    let model_b = models_dir.join("model-b.gguf");
+    fs::write(&model_b, "dummy").unwrap();
+    fs::write(
+        models_dir.join("model-b.toml"),
+        "[llama-herd]\ntotal-layers = 61\n[llama-server-long]\nngl = \"--10\"\n",
+    )
+    .unwrap();
+
+    let preset_path = dir.path().join("models-preset.ini");
+    let presets = vec![
+        ("model-a".to_owned(), model_a),
+        ("model-b".to_owned(), model_b),
+    ];
+
+    let mut state = AppState::new(
+        presets,
+        models_dir,
+        preset_path,
+        HashMap::new(),
+        PathBuf::from("llama-server"),
+        llama_herd::tui::theme::Theme::default(),
+    );
+
+    // Model A omits ngl while total-layers = 61: must load "auto", never 61.
+    assert_eq!(state.total_layers, Some(61));
+    assert_eq!(state.ngl, "auto");
+
+    // Model B sets ngl = "--10": TUI preserves the raw delta string for editing/saving.
+    state.selected_model_index = 1;
+    state.preset_index = 1;
+    state.load_current_preset_settings(None);
+    assert_eq!(state.total_layers, Some(61));
+    assert_eq!(state.ngl, "--10");
 }

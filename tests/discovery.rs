@@ -155,6 +155,17 @@ fn test_find_matching_mmproj_heuristics() -> TestResult {
     let matched_none = find_matching_mmproj(&PathBuf::from("gemma-2-9b-it.gguf"), &empty_list);
     assert_eq!(matched_none, None);
 
+    // 6. Multiple sized projectors: E2B model must match E2B projector, NOT 12b projector
+    let mmproj_12b = PathBuf::from("gemma-4-12b-it-mmproj-BF16.gguf");
+    let mmproj_e2b = PathBuf::from("gemma-4-E2B-it-mmproj-BF16.gguf");
+    let mmproj_e4b = PathBuf::from("gemma-4-E4B-it-mmproj-BF16.gguf");
+    let multi_size_list = vec![mmproj_12b, mmproj_e2b.clone(), mmproj_e4b];
+    let matched_multi = find_matching_mmproj(
+        &PathBuf::from("gemma-4-E2B-it-heretic.i1-Q5_K_M.gguf"),
+        &multi_size_list,
+    );
+    assert_eq!(matched_multi, Some(mmproj_e2b));
+
     Ok(())
 }
 
@@ -323,7 +334,7 @@ fn test_generate_presets_ini_generation() -> TestResult {
 
     // Verify properties mapped to INI format
     assert!(ini_content.contains("ctx-size = 8192")); // parsed "8k" -> 8192
-    assert!(ini_content.contains("n-gpu-layers = 42")); // total-layers used as fallback for auto NGL
+    assert!(ini_content.contains("n-gpu-layers = auto")); // total-layers does not override auto NGL
     assert!(ini_content.contains("temp = 0.7"));
 
     // Verify passthrough formatting
@@ -336,7 +347,7 @@ fn test_generate_presets_ini_generation() -> TestResult {
     // Verify draft speculative decoding mapping
     assert!(ini_content.contains("model-draft ="));
     assert!(ini_content.contains("spec-type = draft-mtp")); // mtp mapped to draft-mtp
-    assert!(ini_content.contains("gpu-layers-draft = 8"));
+    assert!(ini_content.contains("gpu-layers-draft = auto"));
     assert!(ini_content.contains("spec-draft-n-max = 5"));
 
     Ok(())
@@ -371,7 +382,7 @@ fn test_generate_presets_hyphenated_keys() {
     assert!(!content.contains("[default]"));
     assert!(content.contains("[test-model]"));
     assert!(content.contains("ctx-size = 8192"));
-    assert!(content.contains("n-gpu-layers = 32"));
+    assert!(content.contains("n-gpu-layers = auto"));
 }
 
 #[test]
@@ -404,7 +415,7 @@ fn test_generate_presets_draft_hyphenated_keys() {
     let content = std::fs::read_to_string(output_path).unwrap();
     assert!(content.contains("model-draft ="));
     assert!(content.contains("spec-type = draft-mtp"));
-    assert!(content.contains("gpu-layers-draft = 4"));
+    assert!(content.contains("gpu-layers-draft = auto"));
 }
 
 #[test]
@@ -838,4 +849,523 @@ spec-draft-sampling = "probabilistic"
     assert!(content.contains("moe-cache-mib = 1024"));
     assert!(content.contains("spec-draft-n-ubatch = 16"));
     assert!(content.contains("spec-draft-sampling = probabilistic"));
+}
+
+#[test]
+fn test_generate_presets_ini_with_variant_overrides() {
+    let temp_dir = tempdir().unwrap();
+    let models_dir = temp_dir.path();
+
+    let main_gguf = models_dir.join("my-model.gguf");
+    fs::write(&main_gguf, b"dummy main").unwrap();
+
+    let mmproj_gguf = models_dir.join("my-model-mmproj-f16.gguf");
+    fs::write(&mmproj_gguf, b"dummy mmproj").unwrap();
+
+    let draft_gguf = models_dir.join("my-model-draft.gguf");
+    fs::write(&draft_gguf, b"dummy draft").unwrap();
+    fs::write(
+        models_dir.join("my-model-draft.toml"),
+        r#"
+[llama-herd]
+is-draft = true
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        models_dir.join("my-model.toml"),
+        r#"
+[llama-herd]
+variants = ["base", "draft-vision"]
+
+[llama-server-long]
+ctx-size = "64k"
+n-gpu-layers = 33
+
+[llama-herd.variant-overrides.draft-vision]
+ctx-size = "32k"
+n-gpu-layers = 20
+"#,
+    )
+    .unwrap();
+
+    let ini_path = models_dir.join("models-preset.ini");
+    let res = generate_presets_ini(models_dir, &ini_path, &HashMap::new());
+    assert!(res.is_ok());
+
+    let content = fs::read_to_string(&ini_path).unwrap();
+    let sections = llama_herd::config::parse_settings_ini(&content);
+
+    let base_sec = sections
+        .get("my-model")
+        .expect("Expected base preset section");
+    assert_eq!(base_sec.get("ctx-size").map(String::as_str), Some("65536"));
+    assert_eq!(base_sec.get("n-gpu-layers").map(String::as_str), Some("33"));
+
+    let dv_sec = sections
+        .get("my-draft-vision-model")
+        .expect("Expected draft-vision preset section");
+    assert_eq!(dv_sec.get("ctx-size").map(String::as_str), Some("32768"));
+    assert_eq!(dv_sec.get("n-gpu-layers").map(String::as_str), Some("20"));
+}
+
+#[test]
+fn test_v1_speculative_types_and_ple_sidecar_filtering() {
+    use llama_herd::discovery::{
+        default_spec_type_for_draft, is_auxiliary_sidecar_filename, is_draft_sidecar_filename,
+    };
+
+    assert!(is_draft_sidecar_filename("dflash2-qwen3-8b-q8_0"));
+    assert!(is_draft_sidecar_filename("lilicorr-qwen3-8b-q8_0"));
+    assert!(!is_draft_sidecar_filename("ple-gemma-4-e4b-q4_k_m"));
+
+    assert!(is_auxiliary_sidecar_filename("ple-gemma-4-e4b-q4_k_m"));
+    assert!(is_auxiliary_sidecar_filename("gemma-4-e4b-ple-q4_k_m"));
+    assert!(!is_auxiliary_sidecar_filename("gemma-4-26b-it-q4_k_m"));
+
+    assert_eq!(
+        default_spec_type_for_draft(std::path::Path::new("dflash2-qwen3-8b.gguf")),
+        "draft-dflash2"
+    );
+    assert_eq!(
+        default_spec_type_for_draft(std::path::Path::new("lilicorr-qwen3-8b.gguf")),
+        "draft-lilicorr"
+    );
+
+    let temp_dir = tempdir().unwrap();
+    let models_dir = temp_dir.path();
+    fs::write(models_dir.join("gemma-4-e4b-it-Q4_K_M.gguf"), b"main").unwrap();
+    fs::write(models_dir.join("ple-gemma-4-e4b-it-Q4_K_M.gguf"), b"ple").unwrap();
+
+    let ini_path = models_dir.join("models-preset.ini");
+    generate_presets_ini(models_dir, &ini_path, &HashMap::new()).unwrap();
+    let content = fs::read_to_string(&ini_path).unwrap();
+    let sections = llama_herd::config::parse_settings_ini(&content);
+
+    assert!(sections.contains_key("gemma-4-e4b-it-Q4_K_M"));
+    assert!(!sections.contains_key("ple-gemma-4-e4b-it-Q4_K_M"));
+}
+
+#[test]
+fn test_clean_model_id_preserves_family_names_and_strips_modern_quants() {
+    use llama_herd::discovery::{
+        clean_model_id, find_matching_draft, find_matching_mmproj, insert_variant_suffix,
+        is_secondary_gguf_shard,
+    };
+    use std::path::{Path, PathBuf};
+
+    let m1 = clean_model_id(Path::new("mistral7b_q4_k_m.gguf"));
+    assert!(!m1.contains("mistra-l"), "got {m1}");
+    assert!(
+        m1.to_ascii_lowercase().starts_with("mistral-7b"),
+        "got {m1}"
+    );
+
+    let m2 = clean_model_id(Path::new("qwen2b.GGUF"));
+    assert!(!m2.contains("qwe-n"), "got {m2}");
+    assert_eq!(m2, "qwen-2b");
+
+    // Underscore-delimited size & modern quant stripping in mmproj/draft pairing
+    let model = Path::new("Qwen3_30B_A3B_UD_IQ3_XXS.GGUF");
+    let mmproj = PathBuf::from("Qwen3-30B-A3B-mmproj-BF16.gguf");
+    assert_eq!(
+        find_matching_mmproj(model, std::slice::from_ref(&mmproj)),
+        Some(mmproj)
+    );
+
+    let draft = PathBuf::from("Qwen3_0.6B_Draft_NVFP4.gguf");
+    assert_eq!(
+        find_matching_draft(model, std::slice::from_ref(&draft)),
+        Some(draft)
+    );
+
+    assert!(is_secondary_gguf_shard("model-00002-of-00005.gguf"));
+    assert!(is_secondary_gguf_shard("model-00002-of-00005.GGUF"));
+    assert!(!is_secondary_gguf_shard("model-00001-of-00005.gguf"));
+
+    let suffixed = insert_variant_suffix("llama3", "vision");
+    assert_eq!(suffixed, "llama3-vision");
+}
+
+#[test]
+fn test_discovery_honors_mmproj_none_and_comma_variants_and_avoids_duplicate_sections() {
+    use llama_herd::discovery::{parse_variants_value, sanitize_ini_value};
+
+    // Sub-fixture A: mmproj = "none" disables auto-pairing and vision variant generation
+    let dir_a = tempdir().expect("tempdir a");
+    let m_a = dir_a.path().join("model.gguf");
+    let mm_a = dir_a.path().join("model-mmproj-BF16.gguf");
+    fs::write(&m_a, b"GGUF").expect("gguf");
+    fs::write(&mm_a, b"GGUF").expect("mmproj");
+    fs::write(
+        dir_a.path().join("model.toml"),
+        "[llama-herd]\nmmproj = \"none\"\n",
+    )
+    .expect("toml");
+
+    let ini_a_path = dir_a.path().join("models-preset.ini");
+    generate_presets_ini(dir_a.path(), &ini_a_path, &HashMap::new()).expect("generate a");
+    let ini_a = fs::read_to_string(&ini_a_path).expect("read ini a");
+    assert!(
+        !ini_a.contains("mmproj ="),
+        "mmproj='none' must disable auto-pairing: {ini_a}"
+    );
+    assert!(
+        !ini_a.contains("-vision"),
+        "mmproj='none' must disable vision variant: {ini_a}"
+    );
+    // Unconfigured sampling defaults must not be forced into INI
+    assert!(
+        !ini_a.contains("\ntemp ="),
+        "unexpected forced temp: {ini_a}"
+    );
+    assert!(
+        !ini_a.contains("\ntop-p ="),
+        "unexpected forced top-p: {ini_a}"
+    );
+    assert!(
+        !ini_a.contains("\ntop-k ="),
+        "unexpected forced top-k: {ini_a}"
+    );
+
+    // Sub-fixture B: comma-separated variants = "base, vision" + duplicate section deduplication
+    let dir_b = tempdir().expect("tempdir b");
+    let m_b = dir_b.path().join("model.gguf");
+    let m_b_collision = dir_b.path().join("model-vision.gguf");
+    let m_b_shard2 = dir_b.path().join("model-00002-of-00002.gguf");
+    let mm_b = dir_b.path().join("model-mmproj-BF16.gguf");
+    fs::write(&m_b, b"GGUF").expect("gguf");
+    fs::write(&m_b_collision, b"GGUF").expect("collision gguf");
+    fs::write(&m_b_shard2, b"GGUF").expect("shard2");
+    fs::write(&mm_b, b"GGUF").expect("mmproj");
+    fs::write(
+        dir_b.path().join("model.toml"),
+        "[llama-herd]\nvariants = \"base, vision\"\n[llama-server-long]\nspec-type = \"ngram-simple\"\n",
+    )
+    .expect("toml");
+
+    let ini_b_path = dir_b.path().join("models-preset.ini");
+    generate_presets_ini(dir_b.path(), &ini_b_path, &HashMap::new()).expect("generate b");
+    let ini_b = fs::read_to_string(&ini_b_path).expect("read ini b");
+    let vision_header_count = ini_b.matches("[model-vision]").count();
+    assert_eq!(
+        vision_header_count, 1,
+        "comma-separated variants must expand [model-vision] and deduplicate collisions: {ini_b}"
+    );
+    assert!(
+        !ini_b.contains("00002-of-00002"),
+        "secondary shard must be skipped: {ini_b}"
+    );
+    assert!(
+        ini_b.contains("spec-type = ngram-simple"),
+        "draftless ngram-* spec-type must be preserved: {ini_b}"
+    );
+
+    assert_eq!(
+        parse_variants_value(Some(&serde_json::json!("base, vision"))),
+        vec!["base", "vision"]
+    );
+    assert_eq!(sanitize_ini_value("safe\n[injected]\nfoo=bar"), None);
+    assert_eq!(sanitize_ini_value("ok-val"), Some("ok-val".to_owned()));
+
+    // Missing directory must propagate error rather than returning empty silently
+    let missing_dir = dir_b.path().join("does-not-exist");
+    assert!(generate_presets_ini(&missing_dir, &ini_b_path, &HashMap::new()).is_err());
+}
+
+#[test]
+fn test_total_layers_only_used_for_double_minus_delta() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let models_dir = dir.path().join("models");
+    fs::create_dir(&models_dir)?;
+
+    // Main models: omitted ngl, explicit ngl = "auto", and delta ngl = "--10"
+    fs::write(models_dir.join("omitted-ngl.gguf"), b"GGUF")?;
+    fs::write(
+        models_dir.join("omitted-ngl.toml"),
+        "[llama-herd]\ntotal-layers = 61\n",
+    )?;
+
+    fs::write(models_dir.join("auto-ngl.gguf"), b"GGUF")?;
+    fs::write(
+        models_dir.join("auto-ngl.toml"),
+        "[llama-herd]\ntotal-layers = 61\n[llama-server-long]\nngl = \"auto\"\n",
+    )?;
+
+    fs::write(models_dir.join("delta-ngl.gguf"), b"GGUF")?;
+    fs::write(
+        models_dir.join("delta-ngl.toml"),
+        "[llama-herd]\ntotal-layers = 61\n[llama-server-long]\nngl = \"--10\"\n",
+    )?;
+
+    // Draft pairing check: draft with explicit "auto" and draft with delta "--2"
+    fs::write(models_dir.join("main-with-draft-auto.gguf"), b"GGUF")?;
+    fs::write(models_dir.join("draft-auto.gguf"), b"GGUF")?;
+    fs::write(
+        models_dir.join("draft-auto.toml"),
+        "[llama-herd]\nis-draft = true\ntotal-layers = 8\n[llama-server-long]\nngl = \"auto\"\n",
+    )?;
+    fs::write(
+        models_dir.join("main-with-draft-auto.toml"),
+        "[llama-herd]\ndraft = \"draft-auto.gguf\"\ntotal-layers = 32\n",
+    )?;
+
+    fs::write(models_dir.join("main-with-draft-delta.gguf"), b"GGUF")?;
+    fs::write(models_dir.join("draft-delta.gguf"), b"GGUF")?;
+    fs::write(
+        models_dir.join("draft-delta.toml"),
+        "[llama-herd]\nis-draft = true\ntotal-layers = 8\n[llama-server-long]\nngl = \"--2\"\n",
+    )?;
+    fs::write(
+        models_dir.join("main-with-draft-delta.toml"),
+        "[llama-herd]\ndraft = \"draft-delta.gguf\"\ntotal-layers = 32\n",
+    )?;
+
+    let ini_path = dir.path().join("models-preset.ini");
+    generate_presets_ini(&models_dir, &ini_path, &HashMap::new())?;
+    let content = fs::read_to_string(&ini_path)?;
+    let sections = llama_herd::config::parse_settings_ini(&content);
+
+    assert_eq!(
+        sections
+            .get("omitted-ngl")
+            .and_then(|s| s.get("n-gpu-layers"))
+            .map(String::as_str),
+        Some("auto"),
+        "omitted ngl with total-layers must remain auto: {content}"
+    );
+    assert_eq!(
+        sections
+            .get("auto-ngl")
+            .and_then(|s| s.get("n-gpu-layers"))
+            .map(String::as_str),
+        Some("auto"),
+        "explicit ngl = \"auto\" with total-layers must remain auto: {content}"
+    );
+    assert_eq!(
+        sections
+            .get("delta-ngl")
+            .and_then(|s| s.get("n-gpu-layers"))
+            .map(String::as_str),
+        Some("51"),
+        "double-minus ngl = \"--10\" with total-layers = 61 must compute 51: {content}"
+    );
+    assert_eq!(
+        sections
+            .get("main-with-draft-draft-auto")
+            .and_then(|s| s.get("gpu-layers-draft"))
+            .map(String::as_str),
+        Some("auto"),
+        "draft explicit \"auto\" with total-layers must remain auto: {content}"
+    );
+    assert_eq!(
+        sections
+            .get("main-with-draft-draft-delta")
+            .and_then(|s| s.get("gpu-layers-draft"))
+            .map(String::as_str),
+        Some("6"),
+        "draft \"--2\" with total-layers = 8 must compute 6: {content}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_generate_presets_ini_emits_global_and_per_preset_mmproj_device()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let models_dir = dir.path().join("models");
+    fs::create_dir(&models_dir)?;
+
+    // Model 1: has mmproj, [llama-server-long] mmproj-device = "none", no variant override
+    fs::write(models_dir.join("vl-alpha.gguf"), b"GGUF")?;
+    fs::write(models_dir.join("vl-alpha-mmproj-f16.gguf"), b"MMPROJ")?;
+    fs::write(
+        models_dir.join("vl-alpha.toml"),
+        r#"
+[llama-herd]
+variants = ["base", "vision"]
+
+[llama-server-long]
+mmproj-device = "none"
+"#,
+    )?;
+
+    // Model 2: has mmproj, [llama-server-long] mmproj-device = "none", variant override "CUDA0" for vision
+    fs::write(models_dir.join("vl-beta.gguf"), b"GGUF")?;
+    fs::write(models_dir.join("vl-beta-mmproj-f16.gguf"), b"MMPROJ")?;
+    fs::write(
+        models_dir.join("vl-beta.toml"),
+        r#"
+[llama-herd]
+variants = ["base", "vision"]
+
+[llama-server-long]
+mmproj-device = "none"
+
+[llama-herd.variant-overrides.vision]
+mmproj-device = "CUDA0"
+"#,
+    )?;
+
+    // Model 3: has mmproj, mmproj-device = "auto" (must omit mmproj-device in preset even when global is set)
+    fs::write(models_dir.join("vl-gamma.gguf"), b"GGUF")?;
+    fs::write(models_dir.join("vl-gamma-mmproj-f16.gguf"), b"MMPROJ")?;
+    fs::write(
+        models_dir.join("vl-gamma.toml"),
+        r#"
+[llama-herd]
+variants = ["vision"]
+
+[llama-server-long]
+mmproj-device = "auto"
+"#,
+    )?;
+
+    // Model 4: has mmproj, NO mmproj-device in TOML (inherits global mmproj-device into preset)
+    fs::write(models_dir.join("vl-delta.gguf"), b"GGUF")?;
+    fs::write(models_dir.join("vl-delta-mmproj-f16.gguf"), b"MMPROJ")?;
+    fs::write(
+        models_dir.join("vl-delta.toml"),
+        r#"
+[llama-herd]
+variants = ["vision"]
+"#,
+    )?;
+
+    // Model 5: has mmproj, mmproj-device = "NONE" (must normalize to lowercase "none")
+    fs::write(models_dir.join("vl-epsilon.gguf"), b"GGUF")?;
+    fs::write(models_dir.join("vl-epsilon-mmproj-f16.gguf"), b"MMPROJ")?;
+    fs::write(
+        models_dir.join("vl-epsilon.toml"),
+        r#"
+[llama-herd]
+variants = ["vision"]
+
+[llama-server-long]
+mmproj-device = "NONE"
+"#,
+    )?;
+
+    // Sub-case A: global mmproj-device = "CUDA1", global device = "none"
+    let mut global_cfg = HashMap::new();
+    global_cfg.insert("mmproj-device".to_owned(), serde_json::json!("CUDA1"));
+    global_cfg.insert("device".to_owned(), serde_json::json!("none"));
+
+    let ini_a_path = dir.path().join("models-preset-a.ini");
+    generate_presets_ini(&models_dir, &ini_a_path, &global_cfg)?;
+    let content_a = fs::read_to_string(&ini_a_path)?;
+    let sections_a = llama_herd::config::parse_settings_ini(&content_a);
+
+    assert!(
+        !sections_a
+            .get("*")
+            .expect("[*] section")
+            .contains_key("mmproj-device"),
+        "[*] must not emit mmproj-device so per-model 'auto' can follow --device: {content_a}"
+    );
+    assert!(
+        !content_a.contains("tensor-split"),
+        "global device = \"none\" must suppress tensor-split in INI: {content_a}"
+    );
+
+    // Alpha base (non-vision) omits mmproj-device; Alpha vision emits mmproj-device = none
+    let alpha_base = sections_a.get("vl-alpha").expect("vl-alpha base preset");
+    assert!(
+        !alpha_base.contains_key("mmproj-device"),
+        "non-vision preset must omit mmproj-device: {alpha_base:?}"
+    );
+    let alpha_vision = sections_a
+        .get("vl-vision-alpha")
+        .expect("vl-vision-alpha preset");
+    assert_eq!(
+        alpha_vision.get("mmproj-device").map(String::as_str),
+        Some("none"),
+        "vision preset with mmproj-device=\"none\" must emit mmproj-device = none: {alpha_vision:?}"
+    );
+
+    // Beta base omits mmproj-device; Beta vision uses variant-override "CUDA0"
+    let beta_base = sections_a.get("vl-beta").expect("vl-beta base preset");
+    assert!(
+        !beta_base.contains_key("mmproj-device"),
+        "non-vision preset must omit mmproj-device: {beta_base:?}"
+    );
+    let beta_vision = sections_a
+        .get("vl-vision-beta")
+        .expect("vl-vision-beta preset");
+    assert_eq!(
+        beta_vision.get("mmproj-device").map(String::as_str),
+        Some("CUDA0"),
+        "vision variant override must emit mmproj-device = CUDA0: {beta_vision:?}"
+    );
+
+    // Gamma vision with mmproj-device = "auto" omits mmproj-device even when global is "CUDA1"
+    let gamma_vision = sections_a
+        .get("vl-vision-gamma")
+        .expect("vl-vision-gamma preset");
+    assert!(
+        !gamma_vision.contains_key("mmproj-device"),
+        "preset with mmproj-device=\"auto\" must omit mmproj-device: {gamma_vision:?}"
+    );
+
+    // Delta vision with no mmproj-device inherits global "CUDA1"
+    let delta_vision = sections_a
+        .get("vl-vision-delta")
+        .expect("vl-vision-delta preset");
+    assert_eq!(
+        delta_vision.get("mmproj-device").map(String::as_str),
+        Some("CUDA1"),
+        "vision preset without mmproj-device must inherit global CUDA1: {delta_vision:?}"
+    );
+
+    // Epsilon vision with mmproj-device = "NONE" normalizes to lowercase "none"
+    let epsilon_vision = sections_a
+        .get("vl-vision-epsilon")
+        .expect("vl-vision-epsilon preset");
+    assert_eq!(
+        epsilon_vision.get("mmproj-device").map(String::as_str),
+        Some("none"),
+        "vision preset with mmproj-device=\"NONE\" must normalize to none: {epsilon_vision:?}"
+    );
+
+    // Sub-case B: global mmproj-device = "auto" omits mmproj-device in [*] and inheriting presets
+    let mut global_auto = HashMap::new();
+    global_auto.insert("mmproj-device".to_owned(), serde_json::json!("auto"));
+    let ini_b_path = dir.path().join("models-preset-b.ini");
+    generate_presets_ini(&models_dir, &ini_b_path, &global_auto)?;
+    let content_b = fs::read_to_string(&ini_b_path)?;
+    let sections_b = llama_herd::config::parse_settings_ini(&content_b);
+    assert!(
+        !sections_b
+            .get("*")
+            .expect("[*] section")
+            .contains_key("mmproj-device"),
+        "[*] must omit mmproj-device when global mmproj-device=\"auto\": {content_b}"
+    );
+    assert!(
+        !sections_b
+            .get("vl-vision-delta")
+            .expect("vl-vision-delta preset")
+            .contains_key("mmproj-device"),
+        "inheriting preset must omit mmproj-device when global mmproj-device=\"auto\": {content_b}"
+    );
+
+    // Sub-case C: global mmproj-device = "NONE" normalizes to lowercase "none" on inheriting preset
+    let mut global_none_upper = HashMap::new();
+    global_none_upper.insert("mmproj-device".to_owned(), serde_json::json!("NONE"));
+    let ini_c_path = dir.path().join("models-preset-c.ini");
+    generate_presets_ini(&models_dir, &ini_c_path, &global_none_upper)?;
+    let content_c = fs::read_to_string(&ini_c_path)?;
+    let sections_c = llama_herd::config::parse_settings_ini(&content_c);
+    assert_eq!(
+        sections_c
+            .get("vl-vision-delta")
+            .and_then(|s| s.get("mmproj-device"))
+            .map(String::as_str),
+        Some("none"),
+        "global mmproj-device=\"NONE\" must normalize to lowercase none: {content_c}"
+    );
+
+    Ok(())
 }

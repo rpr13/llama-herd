@@ -1,8 +1,14 @@
 //! Configuration structures and helpers for parsing GGUF/TOML config files.
 
+/// Strongly typed model configuration schema.
+pub mod model;
+pub use model::*;
+
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // --- CONFIGURATION STRUCTURES ---
 
@@ -16,11 +22,11 @@ pub struct ModelAssets {
 }
 
 /// Dynamic settings overridden by the user on the dashboard.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct UserSettings {
-    /// Context size in tokens.
+    /// Context size in tokens (`0` defers to TOML / variant override / default).
     pub ctx: usize,
-    /// GPU offload layer specification.
+    /// GPU offload layer specification (empty defers to TOML / variant override / `"auto"`).
     pub ngl: String,
     /// Optional path to the vision projector model.
     pub mmproj: Option<PathBuf>,
@@ -28,8 +34,97 @@ pub struct UserSettings {
     pub draft_model: Option<PathBuf>,
     /// GPU offload layer specification for the draft model.
     pub draft_ngl: String,
-    /// Optional model alias / display name to pass to llama-server via `--alias`.
+    /// Optional model alias / display name to pass to `llama-server` via `--alias`.
     pub model_alias: Option<String>,
+    /// Whether speculative decoding using a draft model is active for the selected variant.
+    pub use_draft: bool,
+    /// Explicit variant key (`"base"`, `"draft"`, `"vision"`, `"draft-vision"`) when launching from TUI.
+    pub variant_key: Option<String>,
+    /// Optional total layer count override for `--N` GPU layer delta calculations.
+    pub total_layers: Option<usize>,
+    /// Explicitly clears any TOML/variant `mmproj-device` override (e.g. Dashboard reset to Inherit before saving).
+    pub clear_mmproj_device: bool,
+    /// Full `[llama-server-long]` overrides from the Dashboard for Single Mode CLI parity.
+    pub override_params: LlamaServerLongConfig,
+}
+
+/// Applies variant-specific TOML overrides onto a model configuration map.
+///
+/// Resolves `[llama-herd.variant-overrides.<variant_id>]` (and root `variant-overrides`)
+/// so both Router INI generation and Single Mode parameter construction match.
+pub fn apply_variant_overrides_to_toml<S: std::hash::BuildHasher>(
+    config: &mut HashMap<String, serde_json::Value, S>,
+    variant_id: &str,
+) {
+    const HERD_ONLY_KEYS: &[&str] = &[
+        "mmproj",
+        "draft",
+        "draft-ngl",
+        "gpu-layers-draft",
+        "ngld",
+        "total-layers",
+        "custom-name",
+        "hidden",
+        "is-hidden",
+    ];
+
+    let override_map = config
+        .get("llama-herd")
+        .and_then(|lh| lh.get("variant-overrides"))
+        .and_then(|vo| vo.get(variant_id))
+        .and_then(serde_json::Value::as_object)
+        .or_else(|| {
+            config
+                .get("variant-overrides")
+                .and_then(|vo| vo.get(variant_id))
+                .and_then(serde_json::Value::as_object)
+        })
+        .cloned();
+
+    let Some(overrides) = override_map else {
+        return;
+    };
+
+    for (key, val) in overrides {
+        if HERD_ONLY_KEYS.contains(&key.as_str()) {
+            let lh = config
+                .entry("llama-herd".to_owned())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if let Some(obj) = lh.as_object_mut() {
+                obj.insert(key, val);
+            }
+            continue;
+        }
+
+        // Remove stale copies from [llama-herd] and root so server-level lookups observe the override.
+        if let Some(lh) = config
+            .get_mut("llama-herd")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            lh.remove(&key);
+            if key == "ngl" || key == "n-gpu-layers" {
+                lh.remove("ngl");
+                lh.remove("n-gpu-layers");
+            }
+        }
+        config.remove(&key);
+        if key == "ngl" || key == "n-gpu-layers" {
+            config.remove("ngl");
+            config.remove("n-gpu-layers");
+        }
+
+        let long_table = config
+            .entry("llama-server-long".to_owned())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let Some(obj) = long_table.as_object_mut() {
+            if key == "ngl" || key == "n-gpu-layers" {
+                obj.insert("ngl".to_owned(), val.clone());
+                obj.insert("n-gpu-layers".to_owned(), val);
+            } else {
+                obj.insert(key, val);
+            }
+        }
+    }
 }
 
 // --- PURE PARSERS & HELPERS ---
@@ -38,7 +133,7 @@ pub struct UserSettings {
 ///
 /// # Errors
 ///
-/// Returns an error if the value is not a string or number, or if the number is negative or unparseable.
+/// Returns an error if the value is not a string or number, or if the number is zero, negative, non-finite, or unparseable.
 pub fn parse_ctx(value: &serde_json::Value) -> Result<usize, String> {
     match value {
         serde_json::Value::Number(num) => num.as_u64().map_or_else(
@@ -46,16 +141,28 @@ pub fn parse_ctx(value: &serde_json::Value) -> Result<usize, String> {
                 num.as_f64().map_or_else(
                     || Err(format!("Invalid number format for context size: {num}")),
                     |f| {
-                        if f < 0.0 {
-                            Err(format!("Invalid negative context size: {f}"))
+                        if !f.is_finite() || f <= 0.0 {
+                            Err(format!("Invalid context size: {f}"))
                         } else {
                             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                            Ok(f as usize)
+                            let val = f as usize;
+                            if val == 0 {
+                                Err("Context size must be greater than zero".to_owned())
+                            } else {
+                                Ok(val)
+                            }
                         }
                     },
                 )
             },
-            |i| usize::try_from(i).map_err(|e| format!("Context size overflow: {e}")),
+            |i| {
+                let val = usize::try_from(i).map_err(|e| format!("Context size overflow: {e}"))?;
+                if val == 0 {
+                    Err("Context size must be greater than zero".to_owned())
+                } else {
+                    Ok(val)
+                }
+            },
         ),
         serde_json::Value::String(s) => parse_ctx_str(s),
         _ => Err(format!("Invalid type for context size: {value:?}")),
@@ -66,27 +173,31 @@ pub fn parse_ctx(value: &serde_json::Value) -> Result<usize, String> {
 ///
 /// # Errors
 ///
-/// Returns an error if the string is empty, contains invalid digits, or if the resulting context size overflows.
+/// Returns an error if the string is empty, zero, negative, non-finite, contains invalid digits, or overflows.
 pub fn parse_ctx_str(s: &str) -> Result<usize, String> {
     let s_trimmed = s.trim();
     if s_trimmed.is_empty() {
         return Err("Context size cannot be empty".to_owned());
     }
-    let s_lower = s_trimmed.to_lowercase();
+    let s_lower = s_trimmed.to_ascii_lowercase();
 
-    if s_lower.ends_with('k') {
-        let val = s_lower[..s_lower.len() - 1]
+    let val = if let Some(prefix) = s_lower.strip_suffix('k') {
+        let base = prefix
             .trim()
             .parse::<usize>()
             .map_err(|e| format!("Failed to parse context size digits: {e}"))?;
-        return val
-            .checked_mul(1024)
-            .ok_or_else(|| "Context size overflowed".to_owned());
+        base.checked_mul(1024)
+            .ok_or_else(|| "Context size overflowed".to_owned())?
+    } else {
+        s_trimmed
+            .parse::<usize>()
+            .map_err(|e| format!("Failed to parse context size: {e}"))?
+    };
+
+    if val == 0 {
+        return Err("Context size must be greater than zero".to_owned());
     }
 
-    let val = s_trimmed
-        .parse::<usize>()
-        .map_err(|e| format!("Failed to parse context size: {e}"))?;
     Ok(val)
 }
 
@@ -105,6 +216,9 @@ pub fn format_ctx_display(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
+    if trimmed == "0" {
+        return "0 (0k)".to_owned();
+    }
     parse_ctx_str(trimmed).map_or_else(
         |_| raw.to_owned(),
         |tokens| {
@@ -118,26 +232,39 @@ pub fn format_ctx_display(raw: &str) -> String {
     )
 }
 
-/// Validates that a setting value does not contain injection attempts (e.g., options starting with '--').
+/// Validates that a setting value does not contain injection attempts, shell metacharacters, or control characters.
 #[must_use]
 pub fn is_safe_value(val: &serde_json::Value) -> bool {
     match val {
         serde_json::Value::String(s) => {
+            if s.chars().any(|c| {
+                matches!(
+                    c,
+                    ';' | '&' | '|' | '`' | '$' | '<' | '>' | '\r' | '\n' | '\0'
+                ) || c.is_control()
+            }) {
+                return false;
+            }
             let trimmed = s.trim();
             if trimmed.starts_with("--") {
                 return false;
             }
             if let Some(after_dash) = trimmed.strip_prefix('-')
                 && (after_dash.is_empty()
-                    || !after_dash.chars().all(|c| c.is_ascii_digit() || c == '.'))
+                    || !after_dash.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    || after_dash.starts_with('.')
+                    || after_dash.ends_with('.')
+                    || after_dash.bytes().filter(|&b| b == b'.').count() > 1
+                    || !trimmed.parse::<f64>().is_ok_and(f64::is_finite))
             {
                 return false;
             }
             true
         }
         serde_json::Value::Array(arr) => arr.iter().all(is_safe_value),
-        serde_json::Value::Object(_) => false,
-        _ => true,
+        serde_json::Value::Number(n) => n.as_f64().is_none_or(f64::is_finite),
+        serde_json::Value::Bool(_) => true,
+        serde_json::Value::Null | serde_json::Value::Object(_) => false,
     }
 }
 
@@ -155,19 +282,30 @@ pub fn get_optimal_threads() -> String {
 }
 
 /// Computes the GPU offload layers if delta syntax (e.g., `--4`) is provided.
+///
+/// Rejects negative numbers, `NaN`, `inf`, and unrecognized tokens by falling back to `default_val`.
 #[must_use]
 pub fn calculate_ngl(input_str: &str, default_val: &str, total_layers: Option<usize>) -> String {
-    if let Some(stripped) = input_str.strip_prefix("--")
-        && let Some(layers) = total_layers
-        && let Ok(delta) = stripped.parse::<usize>()
-    {
-        return layers.saturating_sub(delta).to_string();
+    let trimmed = input_str.trim();
+    if trimmed.is_empty() {
+        return default_val.to_owned();
     }
-    if input_str.is_empty() {
-        default_val.to_owned()
-    } else {
-        input_str.to_owned()
+    if let Some(stripped) = trimmed.strip_prefix("--") {
+        if let Ok(delta) = stripped.parse::<usize>() {
+            if let Some(layers) = total_layers {
+                return layers.saturating_sub(delta).to_string();
+            }
+            return trimmed.to_owned();
+        }
+        return default_val.to_owned();
     }
+    if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("all") {
+        return trimmed.to_owned();
+    }
+    if trimmed.parse::<usize>().is_ok() {
+        return trimmed.to_owned();
+    }
+    default_val.to_owned()
 }
 
 // --- TOML LOADERS ---
@@ -181,14 +319,19 @@ pub const RESTRICTED_LONG: &[&str] = &[
     "kv-unified",
     "cache-type-k",
     "cache-type-v",
+    "cache-ram",
     "ngl",
     "threads",
     "ngld",
     "gpu-layers-draft",
+    "draft",
+    "draft-ngl",
+    "draft-model",
     "spec-draft-ngl",
     "model-draft",
     "spec-draft-model",
     "spec-type",
+    "spec-draft-max",
     "spec-draft-n-max",
     "spec-draft-p-min",
     "is-draft",
@@ -200,6 +343,7 @@ pub const RESTRICTED_LONG: &[&str] = &[
     "model",
     "chat-template-file",
     "mmproj",
+    "mmproj-device",
     "jinja",
     "flash-attn",
     "version",
@@ -214,6 +358,7 @@ pub const RESTRICTED_LONG: &[&str] = &[
     "models-preset",
     "models-max",
     "models-autoload",
+    "models-path",
     "props",
     "temp",
     "top-p",
@@ -247,13 +392,18 @@ pub const RESTRICTED_LONG: &[&str] = &[
     "numa",
     "split-mode",
     "device",
+    "api-key",
     "api-key-file",
+    "llama-server",
+    "server-path",
     "ssl-key-file",
     "ssl-cert-file",
     "tensor-split",
     "fit",
+    "fit-on",
     "fitt",
     "variants",
+    "variant-overrides",
     "is-default",
     "hidden",
     "is-hidden",
@@ -279,26 +429,53 @@ const RESTRICTED_SHORT: &[&str] = &[
     "ncmoe", "rea", "fit", "fitt",
 ];
 
-fn is_invalid_key(k: &str) -> Option<&'static str> {
-    if k.starts_with('-') {
+fn invalid_key_reason(k: &str) -> Option<&'static str> {
+    if k.is_empty() {
+        Some("is empty")
+    } else if k.trim() != k {
+        Some("has leading or trailing whitespace")
+    } else if k.starts_with('-') {
         Some("starts with a dash '-'")
     } else if k.contains('_') {
         Some("contains an underscore '_'")
+    } else if k.contains('=') {
+        Some("contains '='")
+    } else if k.contains('[') || k.contains(']') {
+        Some("contains '[' or ']'")
+    } else if k.contains('.') {
+        Some("contains '.'")
+    } else if k.contains('"') || k.contains('\'') {
+        Some("contains quotes")
+    } else if k
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n' | '\0') || c.is_control())
+    {
+        Some("contains control characters")
     } else {
         None
     }
 }
 
+/// Checks whether a TOML/INI option key is malformed or unsafe.
+#[must_use]
+pub fn is_invalid_key(key: &str) -> bool {
+    invalid_key_reason(key).is_some()
+}
+
 /// Checks if a long option key is restricted.
 #[must_use]
 pub fn is_restricted_key(key: &str) -> bool {
-    RESTRICTED_LONG.contains(&key)
+    let trimmed = key.trim();
+    RESTRICTED_LONG
+        .iter()
+        .any(|&restricted| restricted.eq_ignore_ascii_case(trimmed))
 }
 
 /// Checks if a short option key is restricted.
 #[must_use]
 pub fn is_restricted_short_key(key: &str) -> bool {
-    RESTRICTED_SHORT.contains(&key)
+    let trimmed = key.trim();
+    RESTRICTED_SHORT.contains(&trimmed)
 }
 
 /// Formats a key name to double-dash CLI option style.
@@ -322,6 +499,12 @@ pub fn load_toml_silent(path: &Path) -> HashMap<String, serde_json::Value> {
         return toml_to_json(value, false);
     }
     HashMap::new()
+}
+
+/// Loads a model configuration silently into a strongly-typed `ModelTomlConfig`, returning a default instance on failure.
+#[must_use]
+pub fn load_model_toml_silent(path: &Path) -> ModelTomlConfig {
+    load_model_toml_with_status(path).0
 }
 
 /// Custom error enum representing orchestration and config errors in llama-herd.
@@ -369,7 +552,7 @@ fn toml_to_json(toml: toml::Value, warn: bool) -> HashMap<String, serde_json::Va
     let mut map = HashMap::new();
     if let toml::Value::Table(table) = toml {
         for (k, v) in table {
-            if let Some(reason) = is_invalid_key(&k) {
+            if let Some(reason) = invalid_key_reason(&k) {
                 if warn {
                     println!("[!] Warning: Key '{k}' is invalid ({reason}) and was skipped.");
                 }
@@ -396,7 +579,7 @@ fn convert_toml_val(v: toml::Value, warn: bool) -> serde_json::Value {
         toml::Value::Table(table) => {
             let mut map = serde_json::Map::new();
             for (k, v) in table {
-                if let Some(reason) = is_invalid_key(&k) {
+                if let Some(reason) = invalid_key_reason(&k) {
                     if warn {
                         println!("[!] Warning: Key '{k}' is invalid ({reason}) and was skipped.");
                     }
@@ -412,35 +595,39 @@ fn convert_toml_val(v: toml::Value, warn: bool) -> serde_json::Value {
 
 // --- INI PARSING & MERGING ---
 
-/// Parses a raw INI file string into nested section maps.
+/// Parses a raw INI file string into nested section maps, merging duplicate section blocks.
 #[must_use]
 pub fn parse_settings_ini(content: &str) -> HashMap<String, HashMap<String, String>> {
-    let mut sections = HashMap::new();
-    let mut current_section_name: Option<String> = None;
-    let mut current_section_map = HashMap::new();
+    let mut sections: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut current_section: Option<String> = None;
 
-    for line in content.lines() {
-        let line = line.trim();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
             continue;
         }
 
-        if line.starts_with('[') && line.ends_with(']') {
-            if let Some(sec) = current_section_name.take() {
-                sections.insert(sec, current_section_map);
-                current_section_map = HashMap::new();
+        if line.starts_with('[') && line.ends_with(']') && line.len() >= 2 {
+            let sec_name = line[1..line.len() - 1].trim();
+            if sec_name.is_empty() {
+                current_section = None;
+            } else {
+                let sec_owned = sec_name.to_owned();
+                sections.entry(sec_owned.clone()).or_default();
+                current_section = Some(sec_owned);
             }
-            let sec_name = line[1..line.len() - 1].trim().to_owned();
-            current_section_name = Some(sec_name);
-        } else if let Some(pos) = line.find('=') {
-            let key = line[..pos].trim().to_owned();
-            let value = line[pos + 1..].trim().to_owned();
-            current_section_map.insert(key, value);
+        } else if let Some(ref sec_name) = current_section
+            && let Some(pos) = line.find('=')
+        {
+            let key = line[..pos].trim();
+            if !key.is_empty() {
+                let value = line[pos + 1..].trim().to_owned();
+                sections
+                    .entry(sec_name.clone())
+                    .or_default()
+                    .insert(key.to_owned(), value);
+            }
         }
-    }
-
-    if let Some(sec) = current_section_name {
-        sections.insert(sec, current_section_map);
     }
 
     sections
@@ -470,6 +657,37 @@ pub fn load_settings_from_ini(
     None
 }
 
+fn is_contained_in_dir(path: &Path, dir: &Path) -> bool {
+    if let (Ok(canon_dir), Ok(canon_path)) =
+        (std::fs::canonicalize(dir), std::fs::canonicalize(path))
+    {
+        return canon_path.starts_with(&canon_dir);
+    }
+    !path.components().any(|c| matches!(c, Component::ParentDir)) && path.starts_with(dir)
+}
+
+fn safe_fallback_stem(selected_model: &Path) -> String {
+    let raw = selected_model
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let stripped =
+        if raw.len() > 5 && raw.as_bytes()[raw.len() - 5..].eq_ignore_ascii_case(b".gguf") {
+            &raw[..raw.len() - 5]
+        } else {
+            raw
+        };
+    let sanitized: String = stripped
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | '\0'))
+        .collect();
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        "model".to_owned()
+    } else {
+        sanitized
+    }
+}
+
 /// Scans the models directory for configuration TOML files matching the chosen GGUF model name.
 #[must_use]
 pub fn discover_assets(selected_model: &Path, models_dir: &Path) -> ModelAssets {
@@ -485,11 +703,13 @@ pub fn discover_assets(selected_model: &Path, models_dir: &Path) -> ModelAssets 
     if let Ok(entries) = std::fs::read_dir(models_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
+            if !path.is_file() || !is_contained_in_dir(&path, models_dir) {
+                continue;
+            }
             if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-                let ext_lower = ext.to_lowercase();
-                if ext_lower == "toml" {
+                if ext.eq_ignore_ascii_case("toml") {
                     toml_files.push(path);
-                } else if ext_lower == "jinja" {
+                } else if ext.eq_ignore_ascii_case("jinja") {
                     jinja_files.push(path);
                 }
             }
@@ -501,28 +721,32 @@ pub fn discover_assets(selected_model: &Path, models_dir: &Path) -> ModelAssets 
     jinja_files.sort_by_key(|p| std::cmp::Reverse(p.file_name().unwrap_or_default().len()));
 
     let mut config_data = HashMap::new();
-    for f in toml_files {
-        let f_stem = f
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        if stem.starts_with(&f_stem) {
-            config_data = load_toml_silent(&f);
-            break;
+    if !stem.is_empty() {
+        for f in toml_files {
+            let f_stem = f
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if !f_stem.is_empty() && stem.starts_with(&f_stem) {
+                config_data = load_toml_silent(&f);
+                break;
+            }
         }
     }
 
     let mut jinja_template = None;
-    for f in jinja_files {
-        let f_stem = f
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        if stem.starts_with(&f_stem) {
-            jinja_template = Some(f);
-            break;
+    if !stem.is_empty() {
+        for f in jinja_files {
+            let f_stem = f
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if !f_stem.is_empty() && stem.starts_with(&f_stem) {
+                jinja_template = Some(f);
+                break;
+            }
         }
     }
 
@@ -546,8 +770,11 @@ pub fn resolve_toml_path(selected_model: &Path, models_dir: &Path) -> PathBuf {
     if let Ok(entries) = std::fs::read_dir(models_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
+            if !path.is_file() || !is_contained_in_dir(&path, models_dir) {
+                continue;
+            }
             if let Some(ext) = path.extension().and_then(|s| s.to_str())
-                && ext.to_lowercase() == "toml"
+                && ext.eq_ignore_ascii_case("toml")
             {
                 toml_files.push(path);
             }
@@ -557,23 +784,22 @@ pub fn resolve_toml_path(selected_model: &Path, models_dir: &Path) -> PathBuf {
     // Sort descending by length of file name
     toml_files.sort_by_key(|p| std::cmp::Reverse(p.file_name().unwrap_or_default().len()));
 
-    for f in toml_files {
-        let f_stem = f
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        if stem.starts_with(&f_stem) {
-            return f;
+    if !stem.is_empty() {
+        for f in toml_files {
+            let f_stem = f
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if !f_stem.is_empty() && stem.starts_with(&f_stem) {
+                return f;
+            }
         }
     }
 
-    // Default fallback: exact model name with .toml extension
-    let file_name = selected_model
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map_or("model", |s| s.strip_suffix(".gguf").unwrap_or(s));
-    models_dir.join(format!("{file_name}.toml"))
+    // Default fallback: exact model name with .toml extension contained inside models_dir
+    let safe_stem = safe_fallback_stem(selected_model);
+    models_dir.join(format!("{safe_stem}.toml"))
 }
 
 use std::cell::RefCell;
@@ -619,32 +845,97 @@ pub fn get_llama_herd_dir() -> PathBuf {
         return path;
     }
     if cfg!(target_os = "windows") {
-        if let Ok(appdata) = std::env::var("APPDATA") {
+        if let Ok(appdata) = std::env::var("APPDATA")
+            && !appdata.trim().is_empty()
+        {
             return PathBuf::from(appdata).join("llama-herd");
         }
-    } else if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".config").join("llama-herd");
+    } else {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg).join("llama-herd");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home).join(".config").join("llama-herd");
+        }
     }
     PathBuf::from(".")
 }
 
-/// Saves the global configuration back to its TOML file.
+static TMP_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn strip_nulls_for_toml(val: &serde_json::Value) -> Option<serde_json::Value> {
+    match val {
+        serde_json::Value::Null => None,
+        serde_json::Value::Array(arr) => Some(serde_json::Value::Array(
+            arr.iter().filter_map(strip_nulls_for_toml).collect(),
+        )),
+        serde_json::Value::Object(obj) => {
+            let cleaned: serde_json::Map<String, serde_json::Value> = obj
+                .iter()
+                .filter_map(|(k, v)| strip_nulls_for_toml(v).map(|cv| (k.clone(), cv)))
+                .collect();
+            Some(serde_json::Value::Object(cleaned))
+        }
+        _ => Some(val.clone()),
+    }
+}
+
+/// Saves the global configuration atomically and deterministically back to its TOML file.
 ///
 /// # Errors
 ///
-/// Returns an `std::io::Error` if the directory cannot be created or if the file cannot be written.
+/// Returns an `std::io::Error` if the directory cannot be created, serialization fails, or the file cannot be written.
 pub fn save_config<S: std::hash::BuildHasher>(
     path: &Path,
     config: &HashMap<String, serde_json::Value, S>,
 ) -> Result<(), std::io::Error> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
 
-    let toml_string = toml::to_string(config)
+    let sorted: BTreeMap<&str, serde_json::Value> = config
+        .iter()
+        .filter_map(|(k, v)| strip_nulls_for_toml(v).map(|cv| (k.as_str(), cv)))
+        .collect();
+
+    let toml_string = toml::to_string(&sorted)
         .map_err(|e| std::io::Error::other(format!("TOML serialization error: {e}")))?;
 
-    std::fs::write(path, toml_string)
+    let seq = TMP_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(&tmp_name),
+        _ => PathBuf::from(&tmp_name),
+    };
+
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(toml_string.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    Ok(())
 }
 
 /// Locates the llama-server executable path, checking both config and search paths.
@@ -713,22 +1004,42 @@ pub fn resolve_models_dir<S: std::hash::BuildHasher>(
     None
 }
 
-/// Parses command-line arguments to check for help flag or ini-generation requests.
+/// Parsed command-line options for `llama-herd`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CliArgs {
+    /// Whether to display CLI help and exit.
+    pub show_help: bool,
+    /// Whether to generate `models-preset.ini` and exit.
+    pub generate_ini: bool,
+    /// Whether to start Router Mode immediately upon entering the TUI.
+    pub start_router: bool,
+}
+
+/// Parses command-line arguments into structured CLI flags.
 #[must_use]
-pub fn parse_args(args: &[String]) -> (bool, bool) {
-    let mut show_help = false;
-    let mut generate_ini = false;
+pub fn parse_cli_args(args: &[String]) -> CliArgs {
+    let mut parsed = CliArgs::default();
 
     for arg in args.iter().skip(1) {
         if arg == "-h" || arg == "--help" {
-            show_help = true;
+            parsed.show_help = true;
         }
         if arg == "--ini" {
-            generate_ini = true;
+            parsed.generate_ini = true;
+        }
+        if arg == "--router" {
+            parsed.start_router = true;
         }
     }
 
-    (show_help, generate_ini)
+    parsed
+}
+
+/// Parses command-line arguments to check for help flag or ini-generation requests.
+#[must_use]
+pub fn parse_args(args: &[String]) -> (bool, bool) {
+    let parsed = parse_cli_args(args);
+    (parsed.show_help, parsed.generate_ini)
 }
 
 /// Helper function to retrieve a configuration value as a String from config hierarchy.
@@ -849,13 +1160,16 @@ pub fn find_similar_config_files(model_path: &Path, models_dir: &Path) -> Vec<St
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_lowercase();
+    if stem.is_empty() {
+        return results;
+    }
 
-    // Determine prefix by taking first hyphenated/underscored parts
-    let parts: Vec<&str> = stem.split(['-', '_']).collect();
+    // Determine prefix by taking first non-empty hyphenated/underscored parts
+    let parts: Vec<&str> = stem.split(['-', '_']).filter(|p| !p.is_empty()).collect();
     let prefix = if parts.len() >= 2 {
         format!("{}-{}", parts[0], parts[1])
-    } else if !parts.is_empty() {
-        parts[0].to_owned()
+    } else if let Some(first) = parts.first() {
+        (*first).to_owned()
     } else {
         String::new()
     };
@@ -863,7 +1177,13 @@ pub fn find_similar_config_files(model_path: &Path, models_dir: &Path) -> Vec<St
     if let Ok(entries) = std::fs::read_dir(models_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("toml")
+            if !path.is_file() || !is_contained_in_dir(&path, models_dir) {
+                continue;
+            }
+            if path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
                 && let Some(name) = path.file_name().and_then(|s| s.to_str())
             {
                 let name_lower = name.to_lowercase();
@@ -874,7 +1194,7 @@ pub fn find_similar_config_files(model_path: &Path, models_dir: &Path) -> Vec<St
                     .to_lowercase();
                 if (!prefix.is_empty()
                     && (name_lower.starts_with(&prefix) || name_lower.contains(&prefix)))
-                    || stem.starts_with(&toml_stem)
+                    || (!toml_stem.is_empty() && stem.starts_with(&toml_stem))
                 {
                     results.push(name.to_owned());
                 }

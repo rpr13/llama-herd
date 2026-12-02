@@ -22,12 +22,12 @@ Placed inside the platform-specific global configuration directory to define glo
 | :------------- | :------------ | :--------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `host`         | `"127.0.0.1"` | String     | Host binding IP for `llama-server`.                                                                                                                                                                                                                                                                    |
 | `port`         | `"9931"`      | String/Int | Listen port for incoming inference requests. Managed globally in the Settings tab; llama-herd dynamically finds the next available TCP port sequentially (up to 10 consecutive ports starting at 9931 or the requested port) if set to `"auto"` or occupied, returning an error if none are available. |
-| `flash-attn`   | `"auto"`      | String     | Enables flash attention processing (`"auto"`, `"1"`, or `"0"`).                                                                                                                                                                                                                                        |
-| `cache-type-k` | `"f16"`       | String     | Quantization format for KV cache keys (e.g. `"f16"`, `"q8_0"`, `"q4_0"`).                                                                                                                                                                                                                              |
-| `cache-type-v` | `"f16"`       | String     | Quantization format for KV cache values (e.g. `"f16"`, `"q8_0"`, `"q4_0"`).                                                                                                                                                                                                                            |
-| `kv-unified`   | `true`        | Boolean    | Enables unified KV cache for keys and values.                                                                                                                                                                                                                                                          |
+| `flash-attn`   | `"auto"`      | String     | Enables flash attention processing (`"auto"`, `"on"` / `"1"`, or `"off"` / `"0"`).                                                                                                                                                                                   |
+| `cache-type-k` | `"f16"`       | String     | Quantization format for KV cache keys (e.g. `"f16"`, `"q8_0"`, `"q4_0"`).                                                                                                                                                                                              |
+| `cache-type-v` | `"f16"`       | String     | Quantization format for KV cache values (e.g. `"f16"`, `"q8_0"`, `"q4_0"`).                                                                                                                                                                                            |
+| `kv-unified`   | `true`        | Boolean    | Enables unified KV cache for keys and values.                                                                                                                                                                                                                          |
 | `ctx-checkpoints` | `32`          | Integer    | Max number of context checkpoints to create per slot.                                                                                                                                                                                                                  |
-| `checkpoint-min-step` | `256`      | Integer    | Minimum spacing between context checkpoints in tokens (0 = no minimum).                                                                                                                                                                                                |
+| `checkpoint-min-step` | `8192`     | Integer    | Minimum spacing between context checkpoints in tokens (defaults to 8192, 0 = no minimum).                                                                                                                                                                              |
 | `no-mmap`         | `false`       | Boolean    | Disable memory-mapping for model files, loading everything directly into physical RAM.                                                                                                                                                                                |
 | `models-max`   | `1`           | Integer    | Max loaded models concurrently hosted in Router Mode.                                                                                                                                                                                                                   |
 | `sleep-idle-seconds` | `-1`    | Integer    | Number of seconds of idle time before `llama-server` unloads models to sleep (`-1` = disabled).                                                                                                                                                                        |
@@ -45,7 +45,8 @@ Placed inside the platform-specific global configuration directory to define glo
 | `mlock`        | `false`       | Boolean    | Force system to lock model weights in physical RAM to prevent swapping/paging memory to disk.                                                                                                                                                                                                          |
 | `numa`         | `"none"`      | String     | Attempt NUMA system memory optimizations (distribute, isolate, numactl, or none).                                                                                                                                                                                                                      |
 | `split-mode`   | `"layer"`     | String     | How to split model across multiple GPUs (layer, row, tensor, none).                                                                                                                                                                                                                                    |
-| `device`       | `"none"`      | String     | Comma-separated list of GPU device indices to use for offloading (none = don't offload).                                                                                                                                                                                                                |
+| `device`       | `"auto"`      | String     | Compute devices to use for LLM offloading (`llama-server --device`). `"auto"` uses all available GPUs (omits `--device`), explicit backend IDs (e.g., `"CUDA0"` or `"CUDA0,CUDA1"`) target specific devices, and `"none"` passes `--device none` for explicit CPU-only execution. |
+| `mmproj-device` | `"auto"`     | String     | Compute device for multimodal vision projector offloading (`llama-server --mmproj-device`). `"auto"` follows `--device`, an explicit backend ID (e.g., `"CUDA1"`) pins `mmproj` to that device, and `"none"` forces CPU-only `mmproj` without GPU offload. |
 | `api-key-file` | `"none"`      | String     | The path to a file containing authorized API keys, one per line.                                                                                                                                                                                                                                       |
 | `ssl-key-file` | `"none"`      | String     | Path to a PEM-encoded private key file to enable secure HTTPS communication.                                                                                                                                                                                                                          |
 | `ssl-cert-file`| `"none"`      | String     | Path to a PEM-encoded SSL certificate file to enable secure HTTPS communication.                                                                                                                                                                                                                       |
@@ -56,7 +57,7 @@ Placed inside the platform-specific global configuration directory to define glo
 
 Global settings are visually categorized in the Settings Tab (Tab 2) using styled headers:
 - **llama herd**: Unique orchestrator settings (`llama-server` path, `models-dir` path, `Theme Preset`, `Transparent Background`, and `models-max` active models).
-- **Common params**: Standard connection and performance parameters (`host`, `port`, `threads`, cache sizes, offload options, memory locking, and SSL certificates).
+- **Common params**: Standard connection and performance parameters (`host`, `port`, `threads`, cache sizes, offload options, `device` & `mmproj-device` with live `--list-devices` selector and `[R]` rescan, memory locking, and SSL certificates).
 - **Server-specific params**: Metrics endpoints, prompt caching toggles, and Web UI enablement.
 
 ---
@@ -78,7 +79,7 @@ Inside the TUI, you can edit and save the target TOML filename. Selecting the ta
 ### TOML Key & Value Validation Rules
 
 1. **Keys Rules**: Keys must not contain underscores (`_`) (use hyphens instead) and must not start with a dash (`-`). Violating keys are ignored at parse-time to guarantee command line safety.
-2. **Values Injection Guard**: All option values are checked to prevent option/command injection. Values starting with a double dash (`--`), starting with a single dash followed by alphabetic characters (e.g., `-v`), containing shell metacharacters (e.g., `;`, `&`, `|`), or using objects are rejected. Single negative numeric values or decimals (e.g. `-1`, `-0.5`) are allowed.
+2. **Values Injection Guard**: All option values are checked to prevent option/command injection. Values starting with a double dash (`--`), starting with a single dash followed by alphabetic characters (e.g., `-v`), containing shell metacharacters (e.g., `;`, `&`, `|`), or using objects are rejected. Single negative numeric values or decimals (e.g. `-1`, `-0.5`) are allowed, and `--<digits>` layer delta strings (e.g. `--10`) are allowed specifically for GPU layer options (`ngl`, `n-gpu-layers`, `gpu-layers-draft`, `draft-ngl`, `ngld`).
 3. **Context Size Suffix Restriction**: The `ctx-size` parser strictly accepts numeric values or strings with a `'k'` or `'K'` suffix (multiplying by 1024), rejecting other suffixes (like `'M'` or `'G'`) or non-numeric/negative values to prevent massive VRAM over-allocation.
 
 ### Configuration Tables
@@ -98,8 +99,9 @@ Inside the TUI, you can edit and save the target TOML filename. Selecting the ta
 | `custom-name` / `custom-names` | `none` | String/Table | Custom preset section header alias or per-variant mapping table (`[llama-herd.custom-name]`). |
 | `draft` / `draft-model`      | `none`  | String       | Specific draft model file to pair with (use `"none"` or `"false"` to block pairing). |
 | `mmproj`                     | `none`  | String       | Explicit vision projector filename to couple with this model.                        |
-| `total-layers`               | `none`  | Integer      | Total structural layers of the neural network (used to resolve `"auto"` offloading). |
+| `total-layers`               | `none`  | Integer      | Total structural layers of the neural network (used to compute double-minus delta offloading such as `ngl = "--4"`). |
 | `variants`                   | `"all"` | String/Array | Controls which preset variants are generated (`"base"`, `"draft"`, `"vision"`, `"draft-vision"`, or `"all"`). Accepts a single string or array of strings. |
+| `variant-overrides`          | `none`  | Table        | Granular per-variant parameter overrides (`[llama-herd.variant-overrides.<variant>]`) for `ctx-size`, `n-gpu-layers`/`ngl`, `mmproj-device`, `temp`, `top-p`, and `top-k`. |
 | `hidden` / `is-hidden`       | `false` | Boolean      | Excludes model from `models-preset.ini` generation, Router Mode serving, and the primary dashboard list unless toggled with `H`. |
 
 ##### Custom Preset Naming (`custom-name`)
@@ -137,11 +139,43 @@ variants = "draft-vision"
 
 If a configured variant is unavailable (for example, `"draft-vision"` is requested but no draft model or vision projector exists), LlamaHerd automatically falls back to generating the `"base"` model preset.
 
+##### Per-Variant Parameter Overrides (`variant-overrides`)
+
+The `variant-overrides` table (configured under `[llama-herd.variant-overrides.<variant>]` or `[variant-overrides.<variant>]`) allows configuring specific launch parameters tailored to each variant (`base`, `draft`, `vision`, `draft-vision`).
+
+This is particularly useful when draft or vision variants require smaller context windows or adjusted GPU layer offloads to fit comfortably within VRAM alongside draft models or vision projectors:
+
+```toml
+[llama-herd]
+variants = ["base", "draft-vision"]
+
+# Standard parameters applied to base model
+[llama-server-long]
+ctx-size = "32k"
+ngl = "auto"
+temp = 0.8
+
+# Granular overrides specifically for the combined draft + vision variant
+[llama-herd.variant-overrides.draft-vision]
+ctx-size = "16k"
+ngl = 28
+mmproj-device = "none"
+temp = 0.6
+```
+
+Supported per-variant override parameters:
+- `ctx-size`: Model context window (e.g. `"16k"`, `16384`)
+- `ngl` / `n-gpu-layers`: Number of layers offloaded to GPU
+- `mmproj-device`: Multimodal vision projector compute device (`"auto"`, backend ID like `"CUDA1"`, or `"none"` for CPU-only)
+- `temp`: Sampling temperature
+- `top-p`: Top-P nucleus sampling
+- `top-k`: Top-K sampling
+
 ##### Model Hiding (`hidden` / `is-hidden`)
 
 The `hidden` (or `is-hidden`) option allows excluding auxiliary, test, or inactive models from dynamic preset generation and the main dashboard view:
 
-- **Preset & Router Exclusion**: Hidden models are completely omitted from `models-preset.ini`. Consequently, Router Mode (`F6` or `--cli`) will never load or route requests to a hidden model.
+- **Preset & Router Exclusion**: Hidden models are completely omitted from `models-preset.ini`. Consequently, Router Mode (`F6`) will never load or route requests to a hidden model.
 - **Dashboard Visibility Toggle**: In the Dashboard (`F1`) left panel, hidden models are filtered out by default to keep the list clean. Pressing `H` toggles visibility of hidden models, rendering them with a `[H]` badge.
 - **Parameter Override Toggle**: On the right panel, parameter index 4 (`Hidden`) displays the model's current hiding state. Pressing `Enter` or `Space` toggles the value between `true` and `false`. Changes can then be persisted to the model's TOML config via `Ctrl+S`.
 - **F5 Launch Guard**: LlamaHerd enforces a launch guard preventing accidental execution of hidden models. Pressing `F5` on a hidden model is ignored until the model is unhidden.
@@ -156,7 +190,7 @@ The `hidden` (or `is-hidden`) option allows excluding auxiliary, test, or inacti
 | Key                | Default      | Type       | Description                                                                                                  |
 | :----------------- | :----------- | :--------- | :----------------------------------------------------------------------------------------------------------- |
 | `ctx-size`         | `none`       | String/Int | Overrides context size (supports standard human shorthand with `'k'`/`'K'` suffixes: e.g., `"8k"`, `"32k"`). |
-| `ngl`              | `none`       | String/Int | GPU offloaded layers count (supports `"auto"`).                                                              |
+| `ngl`              | `none`       | String/Int | GPU offloaded layers count (supports `"auto"` and `--N` deltas when `total-layers` is set).               |
 | `temp`             | `0.8`        | Float      | Fallback model temperature parameter.                                                                        |
 | `top-p`            | `0.95`       | Float      | Top-p sampling probability limit.                                                                            |
 | `top-k`            | `40`         | Integer    | Top-k sampling candidate count.                                                                              |
@@ -187,15 +221,16 @@ The `hidden` (or `is-hidden`) option allows excluding auxiliary, test, or inacti
 | `tensor-split`     | `none`       | String     | Proportion of model to offload to each GPU (e.g., `"3,1"` or `"1,1"`). Auto-calculated when multi-GPU is detected. |
 | `fit` / `fit-on`   | `on`         | String     | Fit model layers into available VRAM automatically across detected GPUs.                                     |
 | `fitt`             | `1024`       | Integer    | Target context tokens reserved when fitting layers into available VRAM.                                      |
+| `mmproj-device`    | `"auto"`     | String     | Compute device override for multimodal vision projector offloading (`--mmproj-device`): omit (or leave blank in Dashboard) to inherit global `mmproj-device`, `"auto"` to follow `--device` (overrides non-`"auto"` global in both Single Mode and Router INI), explicit backend ID (e.g., `"CUDA1"`), or `"none"` (CPU-only). |
 
 ### Visual Parameters Grouping (Dashboard Tab)
 
-Model preset parameters are visually grouped in the Preset Details & Parameters panel on Tab 1 (Dashboard) using styled headers (total 33 parameters: indices 0..=32):
+Model preset parameters are visually grouped in the Preset Details & Parameters panel on Tab 1 (Dashboard) using styled headers (total 34 parameters: indices 0..=33):
 - **llama herd**: Unique orchestrator parameters: Preset Name (read-only), Custom Name (index 0), Model File (read-only), Target Config File (index 1), Total Layers (index 2), Variants (index 3), and Hidden (index 4).
-- **Common params**: Main options: Context Size with human-readable k-approximation (index 5), GPU Layers (index 6), MMProj vision projector (index 7), N-CPU-MoE Layers (index 8), and MoE Cache in MiB (index 9).
-- **Sampling params**: Sampling hyper-parameters: Temperature (index 10), Top P (index 11), Top K (index 12), Min P (index 13), Repeat Penalty (index 14), Repeat Last N (index 15), and DRY sampler parameters (indices 16-20).
-- **Server-specific params**: Reasoning Format (index 21), Reasoning Mode (index 22), Reasoning Budget (index 23), Reasoning Effort (index 24), and Reasoning Preserve (index 25).
-- **Draft params**: Speculative decoding parameters: Draft Model (index 26), Draft NGL Layers (index 27), Speculative Type (index 28), Max Speculative Predictions (index 29), Min Probability Threshold (index 30), Spec Draft N Ubatch (index 31), and Spec Draft Sampling (index 32).
+- **Common params**: Main options: Context Size with human-readable k-approximation (index 5), GPU Layers (index 6), MMProj vision projector (index 7), MMProj Device (index 8), N-CPU-MoE Layers (index 9), and MoE Cache in MiB (index 10).
+- **Sampling params**: Sampling hyper-parameters: Temperature (index 11), Top P (index 12), Top K (index 13), Min P (index 14), Repeat Penalty (index 15), Repeat Last N (index 16), and DRY sampler parameters (indices 17-21).
+- **Server-specific params**: Reasoning Format (index 22), Reasoning Mode (index 23), Reasoning Budget (index 24), Reasoning Effort (index 25), and Reasoning Preserve (index 26).
+- **Draft params**: Speculative decoding parameters: Draft Model (index 27), Draft NGL Layers (index 28), Speculative Type (index 29), Max Speculative Predictions (index 30), Min Probability Threshold (index 31), Spec Draft N Ubatch (index 32), and Spec Draft Sampling (index 33).
 
 ### Model Grouping & Variant Badges (Dashboard Left Panel)
 
@@ -213,7 +248,7 @@ Use `↑` / `↓` to navigate between base models in the list, `←` / `→` to 
 
 ## API Endpoint Overview (Router Mode)
 
-When started in **Router Mode** (using `llama-herd --cli` -> Mode 1, or through the TUI -> `F6`), `llama-server` functions as a dynamic gateway. It coordinates the lifecycle of multiple model presets based on client calls:
+When started in **Router Mode** (through the TUI with `F6`, or directly at launch via `llama-herd --router`), `llama-server` functions as a dynamic gateway. It coordinates the lifecycle of multiple model presets based on client calls:
 
 ```
 [Client App] ---> (POST /v1/chat/completions { "model": "qwen2-5-7b-instruct-draft" })
@@ -293,14 +328,14 @@ cache-type-k = q8_0
 cache-type-v = q8_0
 kv-unified = true
 ctx-checkpoints = 32
-checkpoint-min-step = 256
+checkpoint-min-step = 8192
 no-mmap = false
 
 ; --- qwen-7b ---
 [qwen-7b]
 model = /llama/models/Qwen2.5-7B-Instruct.gguf
 ctx-size = 32768
-n-gpu-layers = 28
+n-gpu-layers = auto
 temp = 0.8
 top-p = 0.95
 top-k = 40
@@ -313,7 +348,7 @@ slot-prompt-similarity = 0.5
 [qwen-7b-draft]
 model = /llama/models/Qwen2.5-7B-Instruct.gguf
 ctx-size = 32768
-n-gpu-layers = 28
+n-gpu-layers = auto
 temp = 0.8
 top-p = 0.95
 top-k = 40
@@ -325,7 +360,7 @@ model-draft = /llama/models/Qwen2.5-1.5B-Instruct.gguf
 spec-type = draft-mtp
 spec-draft-n-max = 4
 spec-draft-p-min = 0.85
-gpu-layers-draft = 4
+gpu-layers-draft = auto
 ```
 
 > [!NOTE]
@@ -337,7 +372,7 @@ gpu-layers-draft = 4
 
 ### GPU Offloading (VRAM)
 
-GPU offloading is controlled via the `ngl` option under `[llama-server-long]`. By default, setting `ngl = "auto"` automatically resolves layers based on the `total-layers` setting under `[llama-herd]`. If you hit out-of-memory errors on GPU execution, you can specify negative deltas to allocate remaining layers onto the CPU.
+GPU offloading is controlled via the `ngl` option under `[llama-server-long]`. When omitted or set to `ngl = "auto"`, `"auto"` is passed directly to `llama-server` (allowing features like `--fit on` to size layer offloading automatically), even when `total-layers` is configured under `[llama-herd]`. `total-layers` is used to calculate concrete GPU layer counts when you specify double-minus deltas to leave tail layers off the GPU.
 
 - _Example_: `ngl = "--4"` on a 32-layer model will assign `28` layers to the GPU and offload `4` layers to the system RAM.
 
@@ -357,9 +392,10 @@ Pairing a smaller draft model with a larger primary model (using `draft` under `
 
 ### Multi-GPU Allocation & Hardware Topology Scanner
 
-Llama-Herd automatically scans host GPU hardware across NVIDIA CUDA (`nvidia-smi`), AMD ROCm (`rocm-smi` / Linux sysfs), and Windows WDDM:
+Llama-Herd probes live backend compute devices via `llama-server --list-devices` (cached for 30 seconds and manually refreshable with `[R]` in Settings `F2`) and falls back to scanning host GPU hardware across NVIDIA CUDA (`nvidia-smi`), AMD ROCm (`rocm-smi` / Linux sysfs), and Windows WDDM:
 
-- **Ratio Calculation**: When 2 or more GPUs are detected, Llama-Herd computes an optimal `--tensor-split` ratio (e.g. `"3,1"` for 24GB + 8GB, `"1,1"` for identical cards, or `"3,2,1"` for 3 GPUs).
+- **Device Selection (`device` & `mmproj-device`)**: Global `device` defaults to `"auto"` (uses all available GPUs without emitting `--device`), accepts explicit backend IDs (e.g., `"CUDA0"` or `"CUDA0,CUDA1"`), or `"none"` to force CPU-only execution (`--device none`). Both global Settings (`F2`) and per-model/per-variant Dashboard (`F1`) configs support `mmproj-device` (`"auto"` to follow `--device`, explicit backend ID like `"CUDA1"`, or `"none"` for CPU-only `mmproj`).
+- **Ratio Calculation**: When 2 or more GPUs are detected and global `device` allows multi-GPU (`"auto"`, `"all"`, or a comma-separated list like `"CUDA0,CUDA1"`), Llama-Herd computes an optimal `--tensor-split` ratio (e.g. `"3,1"` for 24GB + 8GB, `"1,1"` for identical cards, or `"3,2,1"` for 3 GPUs). Selecting a single device (e.g. `"CUDA0"`) or `"none"` suppresses automatic `--tensor-split` injection.
 - **Safety Headroom Buffer**: Deducts a dynamic 10–15% (default 12%) safety headroom buffer from each GPU's VRAM to account for OS desktop composition, driver allocations, and CUDA context overhead.
 - **Safety Flags**: Injects `--fit-on` (or `-fit on`) and `--fit-target-token 1024` (or `-fitt 1024`) into presets and launch parameters to automatically fit layers into available VRAM safely.
 
@@ -393,17 +429,23 @@ Llama-Herd acts as a fault-tolerant process supervisor for `llama-server`:
 | `F6` | Global | Start Router Mode server (hidden models are excluded from router presets) |
 | `F7` | Global | Restart currently running server |
 | `F8` | Global | Stop / terminate running server |
+| `R` | Settings (`F2`) | Rescan compute devices via `llama-server --list-devices` |
+| `/` | Dashboard (Left panel) / Settings (`F2`) | Filter models or global settings live (`Enter` keeps filter, `Esc` clears) |
 | `A` / `Space` | Logs Tab | Toggle log autoscroll (scrolls to bottom when enabled) |
 | `P` | Logs Tab | Pause / resume real-time log ingestion |
 | `W` | Logs Tab | Toggle line wrapping |
 | `C` | Logs Tab | Copy full raw log buffer to system clipboard |
-| `Up` / `Down` | Dashboard / All Screens | Navigate between base models (Left panel), list items, fields, or scroll logs |
+| `Y` | Logs Tab | Copy masked launch command to system clipboard |
+| `R` | Logs Tab | Restart active server process |
+| `S` | Logs Tab | Stop active server process and return to Dashboard |
+| `Up` / `Down` | Dashboard / All Screens | Navigate between base models (Left panel), list items, fields, or scroll logs (mouse wheel supported) |
 | `Left` / `Right` | Dashboard (Left panel) | Cycle between available variants for selected model (`[B]`, `[D]`, `[V]`, `[DV]`) |
 | `H` | Dashboard (Left panel) | Toggle showing/hiding hidden models in the base models list (`[H]` badge) |
 | `Tab` | Dashboard | Toggle focus between Models (Left) and Preset Details & Parameters (Right) |
-| `PageUp` / `PageDown` | Logs Tab | Fast scroll logs up / down |
-| `Home` / `End` | Logs Tab | Jump to top / bottom of log stream |
-| `Esc` | Dashboard / Modals | Return to Models list (Right panel) or close modal dialog |
+| `PageUp` / `PageDown` | Dashboard / Settings / Logs / Modals | Fast scroll lists, option selectors, file picker, diff preview, or logs up / down |
+| `Home` / `End` | Dashboard / Settings / Logs / Inputs | Jump to top / bottom of lists and logs, or start / end of text input |
+| `Left` / `Right` / `Del` / `Ctrl+W` / `Ctrl+U` | Text Input Modals | Move cursor, delete at cursor, delete previous word, or clear input |
+| `Esc` | Dashboard / Settings / Logs / Modals | Return to Models list (Right panel), clear filter, close modal dialog, or dismiss warning bar |
 | `Enter` | Dashboard / Modals / Inputs | Focus parameters (Left panel) / edit selected parameter (Right panel) / confirm selection |
-| `Space` | Dashboard (Right panel) | Toggle boolean parameter value (e.g., `Hidden` toggle at index 4) |
+| `Space` | Dashboard (Right panel) / Settings (`F2`) | Toggle boolean parameter (`Hidden`) or global toggles (`Transparent Background`, `fit`, `Web UI`, `Prompt Caching`) |
 | `Ctrl+C` | Global | Clean shutdown and exit Llama-Herd |

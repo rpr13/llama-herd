@@ -34,20 +34,25 @@ fn main() {
         }
 
         // Rerun build.rs if git head or refs change
-        println!("cargo:rerun-if-changed=.git/HEAD");
+        let git_path = |arg: &str| -> Option<std::path::PathBuf> {
+            Command::new("git")
+                .args(["rev-parse", "--git-path", arg])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| std::path::PathBuf::from(s.trim()))
+                .filter(|p| p.exists())
+        };
 
-        // Rerun if branch or tags change
-        let git_dir = Command::new("git")
-            .args(["rev-parse", "--git-dir"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok());
-
-        if let Some(git_dir_str) = git_dir {
-            let git_dir = git_dir_str.trim();
-            println!("cargo:rerun-if-changed={git_dir}/refs/heads");
-            println!("cargo:rerun-if-changed={git_dir}/refs/tags");
+        if let Some(head_path) = git_path("HEAD") {
+            println!("cargo:rerun-if-changed={}", head_path.display());
+        }
+        if let Some(heads_path) = git_path("refs/heads") {
+            println!("cargo:rerun-if-changed={}", heads_path.display());
+        }
+        if let Some(tags_path) = git_path("refs/tags") {
+            println!("cargo:rerun-if-changed={}", tags_path.display());
         }
     }
 

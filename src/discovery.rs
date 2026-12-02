@@ -13,20 +13,55 @@ static MULTIPLE_DASHES_RE: LazyLock<regex::Regex> =
 static VARIANT_SUFFIX_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"-([a-zA-Z0-9_]+)$").expect("Static regex is valid"));
 static SIZE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?i)\b(?:e[24]b|\d+(?:\.\d+)?(?:x\d+)?[bm])\b")
+    regex::Regex::new(r"(?i)(^|[-._\s])(e[24]b|\d+(?:\.\d+)?(?:x\d+)?[bm])($|[-._\s])")
         .expect("Static regex is valid")
 });
 static QUANT_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"\b(?:q\d+(?:_?[k\d](?:_[sml])?)?|f16|fp16|bf16|f32|fp32)\b")
-        .expect("Static regex is valid")
+    regex::Regex::new(
+        r"(?i)(^|[-._\s])((?:ud[-_])?(?:i?q\d+(?:_[0-9k]+(?:_(?:[sml]|xs|xxs|xl))?|_[a-z]{1,3}|k[sml]?)|tq[12]_0|mxfp4(?:_moe)?|nvfp4|f8_e4m3|fp8|f16|fp16|bf16|f32|fp32))($|[-._\s])",
+    )
+    .expect("Static regex is valid")
+});
+static SHARD_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)-(\d{5})-of-(\d{5})\.gguf$").expect("Static regex is valid")
 });
 static SPLIT_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"[-._\s]+").expect("Static regex is valid"));
 
+fn strip_delimiter_tokens(input: &str, re: &regex::Regex) -> String {
+    let mut current = input.to_owned();
+    loop {
+        let next = re.replace_all(&current, "${1} ${3}").into_owned();
+        if next == current {
+            return next;
+        }
+        current = next;
+    }
+}
+
+/// Checks if a GGUF filename is a secondary split shard (e.g. `model-00002-of-00005.gguf`),
+/// keeping the primary shard (`-00001-of-...`).
+#[must_use]
+pub fn is_secondary_gguf_shard(filename: &str) -> bool {
+    SHARD_RE
+        .captures(filename)
+        .and_then(|caps| caps.get(1))
+        .and_then(|m| m.as_str().parse::<u32>().ok())
+        .is_some_and(|idx| idx > 1)
+}
+
 /// Normalizes a model path stem into a standard clean model ID string.
 #[must_use]
 pub fn clean_model_id(path: &Path) -> String {
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let stem = if path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+    {
+        path.file_stem().and_then(|s| s.to_str()).unwrap_or("")
+    } else {
+        path.file_stem().and_then(|s| s.to_str()).unwrap_or("")
+    };
     let with_hyphens = stem.replace('.', "-");
 
     let formatted = MODEL_ID_RE.replace_all(&with_hyphens, |caps: &regex::Captures| {
@@ -46,11 +81,165 @@ pub fn clean_model_id(path: &Path) -> String {
         .into_owned()
 }
 
-/// Inserts a suffix (like 'vision' or 'draft') into a model ID before its final segment.
+/// Inserts a suffix (like 'vision' or 'draft') into a model ID before its final segment,
+/// or appends `-{suffix}` when no hyphenated tail exists.
 #[must_use]
 pub fn insert_variant_suffix(name: &str, suffix: &str) -> String {
-    let rep = format!("-{suffix}-${{1}}");
-    VARIANT_SUFFIX_RE.replace(name, rep.as_str()).into_owned()
+    if VARIANT_SUFFIX_RE.is_match(name) {
+        let rep = format!("-{suffix}-${{1}}");
+        VARIANT_SUFFIX_RE.replace(name, rep.as_str()).into_owned()
+    } else {
+        format!("{name}-{suffix}")
+    }
+}
+
+/// Parses a `variants` configuration value supporting both TOML arrays and comma-separated strings.
+#[must_use]
+pub fn parse_variants_value(val: Option<&serde_json::Value>) -> Vec<String> {
+    const VALID_VARIANTS: &[&str] = &["base", "draft", "vision", "draft-vision", "all"];
+    let Some(val) = val else {
+        return Vec::new();
+    };
+
+    let raw_items: Vec<String> = val.as_str().map_or_else(
+        || {
+            val.as_array().map_or_else(Vec::new, |arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str())
+                    .flat_map(|s| s.split(','))
+                    .map(|part| part.trim().to_ascii_lowercase())
+                    .collect()
+            })
+        },
+        |s| {
+            s.split(',')
+                .map(|part| part.trim().to_ascii_lowercase())
+                .collect()
+        },
+    );
+
+    let mut result = Vec::new();
+    for item in raw_items {
+        if VALID_VARIANTS.contains(&item.as_str()) && !result.contains(&item) {
+            result.push(item);
+        }
+    }
+    result
+}
+
+/// Sanitizes an INI scalar value by rejecting control characters (`\r`, `\n`, `\0`, etc.)
+/// and bracketed INI section header injection attempts.
+#[must_use]
+pub fn sanitize_ini_value(val: &str) -> Option<String> {
+    if val.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = val.trim();
+    if trimmed.starts_with('[') {
+        return None;
+    }
+    Some(val.to_owned())
+}
+
+fn format_ini_json_value(val: &serde_json::Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        sanitize_ini_value(s)
+    } else if let Some(b) = val.as_bool() {
+        Some(b.to_string())
+    } else if let Some(n) = val.as_i64() {
+        Some(n.to_string())
+    } else if let Some(u) = val.as_u64() {
+        Some(u.to_string())
+    } else if let Some(f) = val.as_f64() {
+        f.is_finite().then(|| f.to_string())
+    } else if let Some(arr) = val.as_array() {
+        let mut items = Vec::with_capacity(arr.len());
+        for item in arr {
+            let formatted = if let Some(s) = item.as_str() {
+                sanitize_ini_value(s)?
+            } else if let Some(b) = item.as_bool() {
+                b.to_string()
+            } else if let Some(n) = item.as_i64() {
+                n.to_string()
+            } else if let Some(u) = item.as_u64() {
+                u.to_string()
+            } else {
+                let f = item.as_f64()?;
+                if !f.is_finite() {
+                    return None;
+                }
+                f.to_string()
+            };
+            items.push(formatted);
+        }
+        Some(items.join(","))
+    } else {
+        None
+    }
+}
+
+enum SidecarResolution {
+    Unset,
+    Explicit(Option<PathBuf>),
+}
+
+fn resolve_sidecar_setting(
+    explicit_val: Option<&serde_json::Value>,
+    models_dir: &Path,
+) -> SidecarResolution {
+    let Some(val) = explicit_val else {
+        return SidecarResolution::Unset;
+    };
+    if val.as_bool() == Some(false) {
+        return SidecarResolution::Explicit(None);
+    }
+    let Some(cfg) = val.as_str() else {
+        return SidecarResolution::Unset;
+    };
+    let trimmed = cfg.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("false")
+    {
+        return SidecarResolution::Explicit(None);
+    }
+    let joined = models_dir.join(trimmed);
+    if joined.exists() {
+        return SidecarResolution::Explicit(Some(joined));
+    }
+    let direct = PathBuf::from(trimmed);
+    if direct.exists() {
+        return SidecarResolution::Explicit(Some(direct));
+    }
+    SidecarResolution::Explicit(None)
+}
+
+/// Resolves an explicit `mmproj` setting (`"none"`/`"false"` disables pairing) or auto-pairs.
+#[must_use]
+pub fn resolve_mmproj_setting(
+    explicit_val: Option<&serde_json::Value>,
+    models_dir: &Path,
+    model_path: &Path,
+    mmproj_files: &[PathBuf],
+) -> Option<PathBuf> {
+    match resolve_sidecar_setting(explicit_val, models_dir) {
+        SidecarResolution::Explicit(path) => path,
+        SidecarResolution::Unset => find_matching_mmproj(model_path, mmproj_files),
+    }
+}
+
+/// Resolves an explicit `draft` setting (`"none"`/`"false"` disables pairing) or auto-pairs.
+#[must_use]
+pub fn resolve_draft_setting(
+    explicit_val: Option<&serde_json::Value>,
+    models_dir: &Path,
+    model_path: &Path,
+    draft_files: &[PathBuf],
+) -> Option<PathBuf> {
+    match resolve_sidecar_setting(explicit_val, models_dir) {
+        SidecarResolution::Explicit(path) => path,
+        SidecarResolution::Unset => find_matching_draft(model_path, draft_files),
+    }
 }
 
 /// Finds the most compatible multimodal projector model (`mmproj`) for a given model.
@@ -66,8 +255,7 @@ pub fn find_matching_mmproj(model_path: &Path, mmproj_files: &[PathBuf]) -> Opti
         .to_lowercase();
 
     let clean_tokens = |name: &str| -> Vec<String> {
-        let cleaned_size = SIZE_RE.replace_all(name, " ");
-        let cleaned_quant = QUANT_RE.replace_all(&cleaned_size, " ");
+        let cleaned_quant = strip_delimiter_tokens(name, &QUANT_RE);
 
         let ignore_tokens = [
             "mmproj", "gguf", "f32", "fp32", "f16", "fp16", "bf16", "it", "chat", "instruct",
@@ -83,6 +271,8 @@ pub fn find_matching_mmproj(model_path: &Path, mmproj_files: &[PathBuf]) -> Opti
 
     let model_tokens = clean_tokens(&model_name_lower);
 
+    let mut best_match: Option<(usize, PathBuf)> = None;
+
     for mf in mmproj_files {
         let stem = mf
             .file_stem()
@@ -92,10 +282,16 @@ pub fn find_matching_mmproj(model_path: &Path, mmproj_files: &[PathBuf]) -> Opti
         let mm_tokens = clean_tokens(&stem);
 
         if !mm_tokens.is_empty() && mm_tokens.iter().all(|t| model_tokens.contains(t)) {
-            return Some(mf.clone());
+            let score = mm_tokens.len();
+            if best_match
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
+            {
+                best_match = Some((score, mf.clone()));
+            }
         }
     }
-    None
+    best_match.map(|(_, path)| path)
 }
 
 /// Finds a compatible speculative draft model for a main model based on name token matching.
@@ -107,9 +303,13 @@ pub fn find_matching_draft(model_path: &Path, draft_files: &[PathBuf]) -> Option
         .unwrap_or("")
         .to_lowercase();
 
-    let clean_tokens = |name: &str| -> Vec<String> {
-        let cleaned_size = SIZE_RE.replace_all(name, " ");
-        let cleaned_quant = QUANT_RE.replace_all(&cleaned_size, " ");
+    let extract_tokens = |name: &str, strip_size: bool| -> Vec<String> {
+        let text_after_size = if strip_size {
+            strip_delimiter_tokens(name, &SIZE_RE)
+        } else {
+            name.to_owned()
+        };
+        let cleaned_quant = strip_delimiter_tokens(&text_after_size, &QUANT_RE);
 
         let ignore_tokens = [
             "assistant",
@@ -117,6 +317,7 @@ pub fn find_matching_draft(model_path: &Path, draft_files: &[PathBuf]) -> Option
             "mtp",
             "dspark",
             "dflash",
+            "dflash2",
             "eagle3",
             "lilicorr",
             "gguf",
@@ -133,7 +334,10 @@ pub fn find_matching_draft(model_path: &Path, draft_files: &[PathBuf]) -> Option
             .collect()
     };
 
-    let main_tokens = clean_tokens(&model_name_lower);
+    let main_raw_tokens = extract_tokens(&model_name_lower, false);
+    let main_stripped_tokens = extract_tokens(&model_name_lower, true);
+
+    let mut best_match: Option<(usize, PathBuf)> = None;
 
     for df in draft_files {
         let df_stem_lower = df
@@ -141,13 +345,46 @@ pub fn find_matching_draft(model_path: &Path, draft_files: &[PathBuf]) -> Option
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_lowercase();
-        let draft_tokens = clean_tokens(&df_stem_lower);
 
-        if !draft_tokens.is_empty() && draft_tokens.iter().all(|t| main_tokens.contains(t)) {
-            return Some(df.clone());
+        let is_mtp = df_stem_lower.contains("mtp");
+
+        // 1. Try matching with model size preserved (exact size match)
+        let draft_raw_tokens = extract_tokens(&df_stem_lower, false);
+        if !draft_raw_tokens.is_empty()
+            && draft_raw_tokens.iter().all(|t| main_raw_tokens.contains(t))
+        {
+            let score = 100 + draft_raw_tokens.len();
+            if best_match
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
+            {
+                best_match = Some((score, df.clone()));
+            }
+            continue;
+        }
+
+        // MTP models are layer-specific and must NEVER match a different model size
+        if is_mtp {
+            continue;
+        }
+
+        // 2. Fallback matching with size stripped (cross-size speculative decoding, e.g. 1B draft for 8B main)
+        let draft_stripped_tokens = extract_tokens(&df_stem_lower, true);
+        if !draft_stripped_tokens.is_empty()
+            && draft_stripped_tokens
+                .iter()
+                .all(|t| main_stripped_tokens.contains(t))
+        {
+            let score = draft_stripped_tokens.len();
+            if best_match
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
+            {
+                best_match = Some((score, df.clone()));
+            }
         }
     }
-    None
+    best_match.map(|(_, path)| path)
 }
 
 /// Discovers active preset names and model file paths defined in a preset INI file.
@@ -178,37 +415,41 @@ pub fn discover_presets_from_ini(preset_path: &Path) -> Vec<(String, PathBuf)> {
     Vec::new()
 }
 
+fn is_gguf_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+}
+
+fn is_toml_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+}
+
 /// Discovers model presets for all hidden models in the models directory.
-/// Excludes vision projectors (`mmproj`) and speculative draft models.
+/// Excludes vision projectors (`mmproj`), secondary GGUF shards, and speculative draft models.
 #[must_use]
 pub fn discover_hidden_presets(models_dir: &Path) -> Vec<(String, PathBuf)> {
     let mut all_ggufs = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(models_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("gguf")
-                && !path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .contains("mmproj")
-            {
-                all_ggufs.push(path);
-            }
-        }
-    }
-    all_ggufs.sort();
-
     let mut toml_files = Vec::new();
     if let Ok(entries) = std::fs::read_dir(models_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("toml") {
+            let file_name = path
+                .file_name()
+                .map_or_default(|n| n.to_string_lossy().into_owned());
+            if is_gguf_file(&path)
+                && !file_name.to_lowercase().contains("mmproj")
+                && !is_secondary_gguf_shard(&file_name)
+            {
+                all_ggufs.push(path);
+            } else if is_toml_file(&path) {
                 toml_files.push(path);
             }
         }
     }
+    all_ggufs.sort();
     toml_files.sort_by_key(|a| std::cmp::Reverse(a.file_name().unwrap_or_default().len()));
 
     let mut hidden_presets = Vec::new();
@@ -218,6 +459,9 @@ pub fn discover_hidden_presets(models_dir: &Path) -> Vec<(String, PathBuf)> {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_lowercase();
+        if is_auxiliary_sidecar_filename(&stem) {
+            continue;
+        }
         let cfg = get_model_toml_config(&stem, &toml_files);
         let is_draft = cfg.as_ref().is_some_and(is_model_draft) || is_draft_sidecar_filename(&stem);
         let is_hidden = cfg.as_ref().is_some_and(is_model_hidden);
@@ -231,13 +475,22 @@ pub fn discover_hidden_presets(models_dir: &Path) -> Vec<(String, PathBuf)> {
 }
 
 /// Checks if a model filename stem matches standard `llama.cpp` draft sidecar prefixes
-/// (`mtp-`, `dspark-`, `dflash-`, `eagle3-`).
+/// (`mtp-`, `dspark-`, `dflash-`, `dflash2-`, `lilicorr-`, `eagle3-`).
 #[must_use]
 pub fn is_draft_sidecar_filename(stem_lower: &str) -> bool {
     stem_lower.starts_with("mtp-")
         || stem_lower.starts_with("dspark-")
         || stem_lower.starts_with("dflash-")
+        || stem_lower.starts_with("dflash2-")
+        || stem_lower.starts_with("lilicorr-")
         || stem_lower.starts_with("eagle3-")
+}
+
+/// Checks if a filename stem represents an auxiliary non-standalone sidecar
+/// such as an external Per-Layer Embeddings (`--ple` / `--shard`) GGUF file.
+#[must_use]
+pub fn is_auxiliary_sidecar_filename(stem_lower: &str) -> bool {
+    stem_lower.starts_with("ple-") || stem_lower.contains("-ple-")
 }
 
 /// Infers the default `--spec-type` for a draft model file based on its filename stem.
@@ -250,11 +503,15 @@ pub fn default_spec_type_for_draft(draft_path: &Path) -> &'static str {
         .to_lowercase();
     if stem.starts_with("dspark-") || stem.contains("-dspark") || stem.contains("_dspark") {
         "draft-dspark"
-    } else if stem.starts_with("dflash-")
-        || stem.contains("-dflash")
-        || stem.contains("_dflash")
-        || stem.contains("lilicorr")
+    } else if stem.starts_with("lilicorr-")
+        || stem.contains("-lilicorr")
+        || stem.contains("_lilicorr")
     {
+        "draft-lilicorr"
+    } else if stem.starts_with("dflash2-") || stem.contains("-dflash2") || stem.contains("_dflash2")
+    {
+        "draft-dflash2"
+    } else if stem.starts_with("dflash-") || stem.contains("-dflash") || stem.contains("_dflash") {
         "draft-dflash"
     } else if stem.starts_with("eagle3-") || stem.contains("eagle3") {
         "draft-eagle3"
@@ -315,142 +572,192 @@ pub fn is_model_hidden<S: std::hash::BuildHasher>(
     check_val(config.get("hidden")) || check_val(config.get("is-hidden"))
 }
 
-/// Generates a `models-preset.ini` file dynamically by scanning the models directory.
-///
-/// # Errors
-///
-/// Returns an `std::io::Error` if the models directory cannot be read or if the output file cannot be written.
-#[allow(clippy::too_many_lines)]
-pub fn generate_presets_ini<S: std::hash::BuildHasher + Default>(
-    models_dir: &Path,
-    output_path: &Path,
-    global_config: &HashMap<String, serde_json::Value, S>,
-) -> Result<PathBuf, std::io::Error> {
+fn json_to_i64(val: &serde_json::Value) -> Option<i64> {
+    val.as_str().map_or_else(
+        || {
+            val.as_i64()
+                .or_else(|| val.as_u64().and_then(|u| i64::try_from(u).ok()))
+        },
+        |s| s.trim().parse::<i64>().ok(),
+    )
+}
+
+fn json_to_u64(val: &serde_json::Value) -> Option<u64> {
+    val.as_str().map_or_else(
+        || {
+            val.as_u64()
+                .or_else(|| val.as_i64().and_then(|i| u64::try_from(i).ok()))
+        },
+        |s| s.trim().parse::<u64>().ok(),
+    )
+}
+
+fn json_to_f64(val: &serde_json::Value) -> Option<f64> {
+    val.as_str().map_or_else(
+        || {
+            val.as_f64()
+                .filter(|f| f.is_finite())
+                .or_else(|| {
+                    val.as_i64()
+                        .and_then(|i| i32::try_from(i).ok())
+                        .map(f64::from)
+                })
+                .or_else(|| {
+                    val.as_u64()
+                        .and_then(|u| u32::try_from(u).ok())
+                        .map(f64::from)
+                })
+        },
+        |s| s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
+    )
+}
+
+fn config_lh_val<'a, S: std::hash::BuildHasher>(
+    config: &'a HashMap<String, serde_json::Value, S>,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    config.get("llama-herd").and_then(|lh| lh.get(key))
+}
+
+fn config_long_val<'a, S: std::hash::BuildHasher>(
+    config: &'a HashMap<String, serde_json::Value, S>,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    config
+        .get("llama-server-long")
+        .and_then(|l| l.get(key))
+        .or_else(|| config.get(key))
+}
+
+fn config_merged_val<'a, S: std::hash::BuildHasher>(
+    config: &'a HashMap<String, serde_json::Value, S>,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    config_lh_val(config, key).or_else(|| config_long_val(config, key))
+}
+
+fn extract_explicit_device(val: Option<&serde_json::Value>) -> Option<String> {
+    val.filter(|v| crate::config::is_safe_value(v))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .and_then(sanitize_ini_value)
+        .map(|s| {
+            if s.eq_ignore_ascii_case("none") {
+                "none".to_owned()
+            } else {
+                s
+            }
+        })
+}
+
+struct ScannedModelsDir {
+    main_models: Vec<PathBuf>,
+    draft_files: Vec<PathBuf>,
+    mmproj_files: Vec<PathBuf>,
+    toml_files: Vec<PathBuf>,
+}
+
+fn scan_models_dir_assets(models_dir: &Path) -> Result<ScannedModelsDir, std::io::Error> {
     let mut all_ggufs = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(models_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("gguf")
-                && !path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .contains("mmproj")
-            {
+    let mut mmproj_files = Vec::new();
+    let mut toml_files = Vec::new();
+
+    for entry in std::fs::read_dir(models_dir)? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        if is_gguf_file(&path) {
+            let file_name = path
+                .file_name()
+                .map_or_default(|n| n.to_string_lossy().into_owned());
+            if is_secondary_gguf_shard(&file_name) {
+                continue;
+            }
+            if file_name.to_lowercase().contains("mmproj") {
+                mmproj_files.push(path);
+            } else {
                 all_ggufs.push(path);
             }
+        } else if is_toml_file(&path) {
+            toml_files.push(path);
         }
     }
-    all_ggufs.sort();
 
-    let mut toml_files = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(models_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("toml") {
-                toml_files.push(path);
-            }
-        }
-    }
+    all_ggufs.sort();
+    mmproj_files.sort();
     toml_files.sort_by_key(|a| std::cmp::Reverse(a.file_name().unwrap_or_default().len()));
 
     let mut main_models = Vec::new();
     let mut draft_files = Vec::new();
-
     for model in &all_ggufs {
         let stem = model
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_lowercase();
+        if is_auxiliary_sidecar_filename(&stem) {
+            continue;
+        }
         let cfg = get_model_toml_config(&stem, &toml_files);
         let is_draft = cfg.as_ref().is_some_and(is_model_draft) || is_draft_sidecar_filename(&stem);
         let is_hidden = cfg.as_ref().is_some_and(is_model_hidden);
 
         if is_draft {
             draft_files.push(model.clone());
-        } else if is_hidden {
-            // Hidden models are omitted from models-preset.ini
-        } else {
+        } else if !is_hidden {
             main_models.push(model.clone());
         }
     }
 
-    let mut mmproj_files = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(models_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("gguf")
-                && path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .contains("mmproj")
-            {
-                mmproj_files.push(path);
-            }
-        }
-    }
-    mmproj_files.sort();
+    Ok(ScannedModelsDir {
+        main_models,
+        draft_files,
+        mmproj_files,
+        toml_files,
+    })
+}
 
-    let get_global_long = |key: &str| -> Option<&serde_json::Value> {
-        global_config
-            .get("llama-server-long")
-            .and_then(|l| l.get(key))
-            .or_else(|| global_config.get(key))
-    };
-
-    let cache_type_k = get_global_long("cache-type-k")
-        .or_else(|| get_global_long("kv-quant"))
-        .or_else(|| get_global_long("kv_quant"))
+fn append_global_ini_section<S: std::hash::BuildHasher>(
+    lines: &mut Vec<String>,
+    global_config: &HashMap<String, serde_json::Value, S>,
+) {
+    let cache_type_k = config_long_val(global_config, "cache-type-k")
+        .or_else(|| config_long_val(global_config, "kv-quant"))
+        .or_else(|| config_long_val(global_config, "kv_quant"))
         .and_then(|v| v.as_str())
-        .unwrap_or("f16");
+        .and_then(sanitize_ini_value)
+        .unwrap_or_else(|| "f16".to_owned());
 
-    let cache_type_v = get_global_long("cache-type-v")
-        .or_else(|| get_global_long("kv-quant"))
-        .or_else(|| get_global_long("kv_quant"))
+    let cache_type_v = config_long_val(global_config, "cache-type-v")
+        .or_else(|| config_long_val(global_config, "kv-quant"))
+        .or_else(|| config_long_val(global_config, "kv_quant"))
         .and_then(|v| v.as_str())
-        .unwrap_or("f16");
+        .and_then(sanitize_ini_value)
+        .unwrap_or_else(|| "f16".to_owned());
 
-    let ctx_checkpoints = get_global_long("ctx-checkpoints").and_then(|v| {
-        v.as_str().map_or_else(
-            || {
-                #[allow(clippy::cast_possible_wrap)]
-                v.as_u64().map(|n| n as i64).or_else(|| v.as_i64())
-            },
-            |s| s.parse::<i64>().ok(),
-        )
-    });
+    let ctx_checkpoints = config_long_val(global_config, "ctx-checkpoints").and_then(json_to_i64);
+    let checkpoint_min_step =
+        config_long_val(global_config, "checkpoint-min-step").and_then(json_to_i64);
 
-    let checkpoint_min_step = get_global_long("checkpoint-min-step").and_then(|v| {
-        v.as_str().map_or_else(
-            || {
-                #[allow(clippy::cast_possible_wrap)]
-                v.as_u64().map(|n| n as i64).or_else(|| v.as_i64())
-            },
-            |s| s.parse::<i64>().ok(),
-        )
-    });
-
-    let flash_attn = get_global_long("flash-attn")
+    let flash_attn = config_long_val(global_config, "flash-attn")
         .and_then(|v| v.as_str())
-        .unwrap_or("auto");
+        .and_then(sanitize_ini_value)
+        .unwrap_or_else(|| "auto".to_owned());
 
-    let kv_unified = get_global_long("kv-unified")
+    let kv_unified = config_long_val(global_config, "kv-unified")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(true);
 
-    let global_load_mode = get_global_long("load-mode").and_then(|v| v.as_str());
-    let global_mlock = get_global_long("mlock")
+    let global_load_mode = config_long_val(global_config, "load-mode").and_then(|v| v.as_str());
+    let global_mlock = config_long_val(global_config, "mlock")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let no_mmap = get_global_long("no-mmap")
+    let no_mmap = config_long_val(global_config, "no-mmap")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
 
-    let mut lines = Vec::new();
     lines.push("version = 1".to_owned());
     lines.push("; Global settings shared across all presets".to_owned());
     lines.push("[*]".to_owned());
@@ -465,670 +772,389 @@ pub fn generate_presets_ini<S: std::hash::BuildHasher + Default>(
     if let Some(step) = checkpoint_min_step {
         lines.push(format!("checkpoint-min-step = {step}"));
     }
-    if let Some(lm) = crate::launcher::resolve_load_mode(global_load_mode, global_mlock, no_mmap) {
-        lines.push(format!("load-mode = {lm}"));
+    if let Some(lm) = crate::launcher::resolve_load_mode(global_load_mode, global_mlock, no_mmap)
+        && let Some(safe_lm) = sanitize_ini_value(&lm)
+    {
+        lines.push(format!("load-mode = {safe_lm}"));
     }
     lines.push(String::new());
+}
 
-    let gpus = scan_gpu_topology();
-    let auto_tensor_split = calculate_tensor_split(&gpus, 0.12);
-
-    for model_path in &main_models {
-        let assets = discover_assets(model_path, models_dir);
-        let clean_name = clean_model_id(model_path);
-
-        let get_lh_val = |key: &str| -> Option<&serde_json::Value> {
-            assets.config.get("llama-herd").and_then(|lh| lh.get(key))
-        };
-        let get_long_val = |key: &str| -> Option<&serde_json::Value> {
-            assets
-                .config
-                .get("llama-server-long")
-                .and_then(|l| l.get(key))
-                .or_else(|| assets.config.get(key))
-        };
-
-        let default_ctx_val = serde_json::Value::String("131072".to_owned());
-        let ctx_val = get_lh_val("ctx-size")
-            .or_else(|| get_long_val("ctx-size"))
-            .unwrap_or(&default_ctx_val)
-            .clone();
-        let ctx_size = crate::config::parse_ctx(&ctx_val).unwrap_or(131_072);
-
-        let ngl_val = get_lh_val("ngl")
-            .or_else(|| get_long_val("ngl"))
-            .and_then(|v| {
-                v.as_str()
-                    .map_or_else(|| v.as_i64().map(|i| i.to_string()), |s| Some(s.to_owned()))
-            })
-            .unwrap_or_else(|| "auto".to_owned());
-        let total_layers = get_lh_val("total-layers")
-            .or_else(|| get_long_val("total-layers"))
-            .and_then(|v| v.as_u64().and_then(|i| usize::try_from(i).ok()));
-        let mut ngl = crate::config::calculate_ngl(&ngl_val, "auto", total_layers);
-        if ngl == "auto"
-            && let Some(total) = total_layers
-        {
-            ngl = total.to_string();
-        }
-
-        let temp = get_lh_val("temp")
-            .or_else(|| get_long_val("temp"))
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(0.8);
-        let top_p = get_lh_val("top-p")
-            .or_else(|| get_long_val("top-p"))
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(0.95);
-        let top_k = get_lh_val("top-k")
-            .or_else(|| get_long_val("top-k"))
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(40);
-        let reasoning = get_lh_val("reasoning")
-            .or_else(|| get_long_val("reasoning"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("auto");
-
-        let model_ctx_checkpoints = get_lh_val("ctx-checkpoints")
-            .or_else(|| get_long_val("ctx-checkpoints"))
-            .and_then(|v| {
-                v.as_str().map_or_else(
-                    || {
-                        #[allow(clippy::cast_possible_wrap)]
-                        v.as_u64().map(|n| n as i64).or_else(|| v.as_i64())
-                    },
-                    |s| s.parse::<i64>().ok(),
-                )
-            });
-
-        let model_checkpoint_min_step = get_lh_val("checkpoint-min-step")
-            .or_else(|| get_long_val("checkpoint-min-step"))
-            .and_then(|v| {
-                v.as_str().map_or_else(
-                    || {
-                        #[allow(clippy::cast_possible_wrap)]
-                        v.as_u64().map(|n| n as i64).or_else(|| v.as_i64())
-                    },
-                    |s| s.parse::<i64>().ok(),
-                )
-            });
-
-        let mut mmproj_file = None;
-        if let Some(mmproj_cfg) = get_lh_val("mmproj")
-            .or_else(|| get_long_val("mmproj"))
-            .and_then(|v| v.as_str())
-        {
-            let mmproj_path = models_dir.join(mmproj_cfg);
-            if mmproj_path.exists() {
-                mmproj_file = Some(mmproj_path);
-            } else {
-                let direct_path = PathBuf::from(mmproj_cfg);
-                if direct_path.exists() {
-                    mmproj_file = Some(direct_path);
-                }
-            }
-        }
-        if mmproj_file.is_none() {
-            mmproj_file = find_matching_mmproj(model_path, &mmproj_files);
-        }
-
-        let mut draft_file = None;
-        let draft_val = get_lh_val("draft").or_else(|| get_long_val("draft"));
-        if let Some(draft_cfg) = draft_val.and_then(|v| v.as_str())
-            && !draft_cfg.to_lowercase().eq("none")
-            && !draft_cfg.to_lowercase().eq("false")
-            && !draft_cfg.is_empty()
-        {
-            let draft_path = models_dir.join(draft_cfg);
-            if draft_path.exists() {
-                draft_file = Some(draft_path);
-            } else {
-                let direct_path = PathBuf::from(draft_cfg);
-                if direct_path.exists() {
-                    draft_file = Some(direct_path);
-                }
-            }
-        }
-        let draft_in_lh = assets
-            .config
-            .get("llama-herd")
-            .and_then(|lh| lh.get("draft"))
-            .is_some();
-        let draft_in_root = assets.config.contains_key("draft");
-
-        if !draft_in_lh && !draft_in_root && draft_file.is_none() {
-            draft_file = find_matching_draft(model_path, &draft_files);
-        }
-
-        let variants_cfg: Option<Vec<String>> = get_lh_val("variants")
-            .or_else(|| get_long_val("variants"))
-            .and_then(|v| {
-                const VALID_VARIANTS: &[&str] = &["base", "draft", "vision", "draft-vision", "all"];
-                let raw_items: Vec<String> = if let Some(s) = v.as_str() {
-                    vec![s.trim().to_lowercase()]
+fn resolve_variant_candidates<S: std::hash::BuildHasher>(
+    config: &HashMap<String, serde_json::Value, S>,
+    clean_name: &str,
+    has_mmproj: bool,
+    has_draft: bool,
+) -> Vec<(&'static str, String, bool, bool)> {
+    let custom_names_val = config_lh_val(config, "custom-name")
+        .or_else(|| config_lh_val(config, "custom-names"))
+        .or_else(|| config_long_val(config, "custom-name"))
+        .or_else(|| config_long_val(config, "custom-names"));
+    let get_variant_custom_name = |variant_id: &str| -> Option<String> {
+        let val = custom_names_val?;
+        val.as_object().map_or_else(
+            || {
+                if variant_id == "base" {
+                    val.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
                 } else {
-                    let arr = v.as_array()?;
-                    arr.iter()
-                        .filter_map(|item| item.as_str())
-                        .map(|s| s.trim().to_lowercase())
-                        .collect()
-                };
-                let valid_items: Vec<String> = raw_items
-                    .into_iter()
-                    .filter(|s| VALID_VARIANTS.contains(&s.as_str()))
-                    .collect();
-                Some(valid_items)
-            });
-
-        let custom_names_val = get_lh_val("custom-name")
-            .or_else(|| get_lh_val("custom-names"))
-            .or_else(|| get_long_val("custom-name"))
-            .or_else(|| get_long_val("custom-names"));
-        let get_variant_custom_name = |variant_id: &str| -> Option<String> {
-            if let Some(val) = custom_names_val {
-                if let Some(obj) = val.as_object() {
-                    if let Some(s) = obj.get(variant_id).and_then(|v| v.as_str()) {
-                        let trimmed = s.trim();
-                        if !trimmed.is_empty() {
-                            return Some(trimmed.to_owned());
-                        }
-                    }
-                } else if variant_id == "base"
-                    && let Some(s) = val.as_str()
-                {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() {
-                        return Some(trimmed.to_owned());
-                    }
+                    None
                 }
-            }
-            None
-        };
-
-        let base_name = get_variant_custom_name("base").unwrap_or_else(|| clean_name.clone());
-        let mut candidates = vec![("base", base_name.clone(), false, false)];
-        if mmproj_file.is_some() {
-            let vis_name = get_variant_custom_name("vision")
-                .unwrap_or_else(|| insert_variant_suffix(&clean_name, "vision"));
-            candidates.push(("vision", vis_name, false, true));
-        }
-        if draft_file.is_some() {
-            let draft_name = get_variant_custom_name("draft")
-                .unwrap_or_else(|| insert_variant_suffix(&clean_name, "draft"));
-            candidates.push(("draft", draft_name, true, false));
-        }
-        if draft_file.is_some() && mmproj_file.is_some() {
-            let dv_name = get_variant_custom_name("draft-vision")
-                .unwrap_or_else(|| insert_variant_suffix(&clean_name, "draft-vision"));
-            candidates.push(("draft-vision", dv_name, true, true));
-        }
-
-        let presets_to_generate: Vec<(String, bool, bool)> = match variants_cfg {
-            Some(ref enabled) if !enabled.iter().any(|v| v == "all") => {
-                let filtered: Vec<(String, bool, bool)> = candidates
-                    .into_iter()
-                    .filter(|(id, _, _, _)| enabled.iter().any(|v| v == id))
-                    .map(|(_, name, ud, uv)| (name, ud, uv))
-                    .collect();
-                if filtered.is_empty() {
-                    vec![(base_name, false, false)]
-                } else {
-                    filtered
-                }
-            }
-            _ => candidates
-                .into_iter()
-                .map(|(_, name, ud, uv)| (name, ud, uv))
-                .collect(),
-        };
-
-        for (preset_name, use_draft, use_vision) in presets_to_generate {
-            let preset_name = preset_name.replace(['\n', '\r'], " ");
-            let mut current_preset = Vec::new();
-            current_preset.push(format!("; --- {preset_name} ---"));
-            current_preset.push(format!("[{preset_name}]"));
-            current_preset.push(format!(
-                "model = {}",
-                model_path
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .replace(['\n', '\r'], " ")
-            ));
-
-            if let Some(template) = &assets.jinja_template {
-                current_preset.push(format!(
-                    "chat-template-file = {}",
-                    template
-                        .to_string_lossy()
-                        .replace('\\', "/")
-                        .replace(['\n', '\r'], " ")
-                ));
-            }
-
-            current_preset.push(format!("ctx-size = {ctx_size}"));
-            current_preset.push(format!("n-gpu-layers = {ngl}"));
-            current_preset.push(format!("temp = {temp}"));
-            current_preset.push(format!("top-p = {top_p}"));
-            current_preset.push(format!("top-k = {top_k}"));
-
-            if let Some(checkpoints) = model_ctx_checkpoints {
-                current_preset.push(format!("ctx-checkpoints = {checkpoints}"));
-            }
-            if let Some(step) = model_checkpoint_min_step {
-                current_preset.push(format!("checkpoint-min-step = {step}"));
-            }
-
-            for float_key in ["min-p", "repeat-penalty", "dry-multiplier", "dry-base"] {
-                if let Some(val) = get_lh_val(float_key)
-                    .or_else(|| get_long_val(float_key))
-                    .and_then(|v| {
-                        v.as_str().map_or_else(
-                            || {
-                                v.as_f64().or_else(|| {
-                                    #[allow(clippy::cast_precision_loss)]
-                                    v.as_i64().map(|i| i as f64)
-                                })
-                            },
-                            |s| s.parse::<f64>().ok(),
-                        )
-                    })
-                {
-                    current_preset.push(format!("{float_key} = {val}"));
-                }
-            }
-
-            for int_key in [
-                "repeat-last-n",
-                "dry-allowed-length",
-                "dry-penalty-last-n",
-                "reasoning-budget",
-            ] {
-                if let Some(val) = get_lh_val(int_key)
-                    .or_else(|| get_long_val(int_key))
-                    .and_then(|v| {
-                        v.as_str().map_or_else(
-                            || {
-                                #[allow(clippy::cast_possible_wrap)]
-                                v.as_u64().map(|n| n as i64).or_else(|| v.as_i64())
-                            },
-                            |s| s.parse::<i64>().ok(),
-                        )
-                    })
-                {
-                    current_preset.push(format!("{int_key} = {val}"));
-                }
-            }
-
-            if let Some(dsb) = get_lh_val("dry-sequence-breaker")
-                .or_else(|| get_long_val("dry-sequence-breaker"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().replace(['\n', '\r'], " "))
-                .filter(|s| !s.is_empty())
-            {
-                current_preset.push(format!("dry-sequence-breaker = {dsb}"));
-            }
-
-            let config_ts = get_lh_val("tensor-split")
-                .or_else(|| get_long_val("tensor-split"))
-                .or_else(|| get_global_long("tensor-split"))
-                .and_then(|v| v.as_str().map(|s| s.trim().to_owned()))
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
-            let tensor_split = config_ts.or_else(|| auto_tensor_split.clone());
-
-            if let Some(ref ts) = tensor_split
-                && !ts.is_empty()
-                && ts != "none"
-            {
-                current_preset.push(format!("tensor-split = {ts}"));
-
-                let fit_val = get_lh_val("fit")
-                    .or_else(|| get_long_val("fit"))
-                    .or_else(|| get_global_long("fit"))
-                    .and_then(|v| {
-                        v.as_str().map_or_else(
-                            || {
-                                v.as_bool()
-                                    .map(|b| if b { "on".to_owned() } else { "off".to_owned() })
-                            },
-                            |s| Some(s.to_owned()),
-                        )
-                    })
-                    .unwrap_or_else(|| "on".to_owned());
-
-                let fitt_target = get_lh_val("fitt")
-                    .or_else(|| get_long_val("fitt"))
-                    .or_else(|| get_global_long("fitt"))
-                    .and_then(|v| {
-                        v.as_str().map_or_else(
-                            || v.as_i64().map(|i| i.to_string()),
-                            |s| Some(s.to_owned()),
-                        )
-                    })
-                    .unwrap_or_else(|| "1024".to_owned());
-
-                current_preset.push(format!("fit = {fit_val}"));
-                current_preset.push(format!("fitt = {fitt_target}"));
-            }
-
-            let explicit_reasoning_format = get_lh_val("reasoning-format")
-                .or_else(|| get_long_val("reasoning-format"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
-
-            if reasoning != "auto" {
-                current_preset.push(format!("reasoning = {reasoning}"));
-            }
-            if let Some(rf) = explicit_reasoning_format {
-                current_preset.push(format!("reasoning-format = {rf}"));
-            } else if reasoning == "on" {
-                current_preset.push("reasoning-format = deepseek".to_owned());
-            }
-
-            if let Some(re) = get_lh_val("reasoning-effort")
-                .or_else(|| get_long_val("reasoning-effort"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                current_preset.push(format!("reasoning-effort = {re}"));
-            }
-
-            if let Some(rp_val) =
-                get_lh_val("reasoning-preserve").or_else(|| get_long_val("reasoning-preserve"))
-            {
-                if let Some(b) = rp_val.as_bool() {
-                    current_preset.push(format!("reasoning-preserve = {b}"));
-                } else if let Some(s) = rp_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    let normalized = match s.to_lowercase().as_str() {
-                        "true" | "on" | "1" => Some("true"),
-                        "false" | "off" | "0" => Some("false"),
-                        _ => None,
-                    };
-                    if let Some(norm) = normalized {
-                        current_preset.push(format!("reasoning-preserve = {norm}"));
-                    }
-                }
-            }
-
-            // Helper to check if a key is restricted and format/write it
-            let write_long_option =
-                |k: &str, val: &serde_json::Value, current_preset: &mut Vec<String>| {
-                    if crate::config::is_restricted_key(k) {
-                        return;
-                    }
-                    let ini_key = k;
-                    if let Some(s) = val.as_str() {
-                        let sanitized = s.replace(['\n', '\r'], " ");
-                        current_preset.push(format!("{ini_key} = {sanitized}"));
-                    } else if let Some(b) = val.as_bool() {
-                        current_preset.push(format!("{ini_key} = {b}"));
-                    } else if let Some(n) = val.as_i64() {
-                        current_preset.push(format!("{ini_key} = {n}"));
-                    } else if let Some(f) = val.as_f64() {
-                        current_preset.push(format!("{ini_key} = {f}"));
-                    } else if let Some(arr) = val.as_array() {
-                        let items: Vec<String> = arr
-                            .iter()
-                            .map(|v| v.as_str().map_or_else(|| v.to_string(), ToOwned::to_owned))
-                            .collect();
-                        current_preset.push(format!("{ini_key} = {}", items.join(",")));
-                    }
-                };
-
-            // 1. Process root level passthrough keys
-            let mut sorted_root_keys: Vec<&String> = assets.config.keys().collect();
-            sorted_root_keys.sort();
-            for k in sorted_root_keys {
-                if k == "llama-herd" || k == "llama-server-short" || k == "llama-server-long" {
-                    continue;
-                }
-                write_long_option(k, &assets.config[k], &mut current_preset);
-            }
-
-            // 2. Process [llama-server-long] table passthrough keys
-            if let Some(long_obj) = assets
-                .config
-                .get("llama-server-long")
-                .and_then(|v| v.as_object())
-            {
-                let mut sorted_long_keys: Vec<&String> = long_obj.keys().collect();
-                sorted_long_keys.sort();
-                for k in sorted_long_keys {
-                    write_long_option(k, &long_obj[k], &mut current_preset);
-                }
-            }
-
-            // 3. Process [llama-server-short] table keys
-            if let Some(short_obj) = assets
-                .config
-                .get("llama-server-short")
-                .and_then(|v| v.as_object())
-            {
-                let mut sorted_short_keys: Vec<&String> = short_obj.keys().collect();
-                sorted_short_keys.sort();
-                for k in sorted_short_keys {
-                    if crate::config::is_restricted_short_key(k) {
-                        continue;
-                    }
-                    let val = &short_obj[k];
-                    if let Some(s) = val.as_str() {
-                        let sanitized = s.replace(['\n', '\r'], " ");
-                        current_preset.push(format!("{k} = {sanitized}"));
-                    } else if let Some(b) = val.as_bool() {
-                        current_preset.push(format!("{k} = {b}"));
-                    } else if let Some(n) = val.as_i64() {
-                        current_preset.push(format!("{k} = {n}"));
-                    } else if let Some(f) = val.as_f64() {
-                        current_preset.push(format!("{k} = {f}"));
-                    }
-                }
-            }
-
-            let model_load_mode = get_lh_val("load-mode")
-                .or_else(|| get_long_val("load-mode"))
-                .and_then(|v| v.as_str());
-            let model_mlock = get_lh_val("mlock")
-                .or_else(|| get_long_val("mlock"))
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let model_no_mmap = get_lh_val("no-mmap")
-                .or_else(|| get_long_val("no-mmap"))
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            if let Some(lm) =
-                crate::launcher::resolve_load_mode(model_load_mode, model_mlock, model_no_mmap)
-            {
-                current_preset.push(format!("load-mode = {lm}"));
-            }
-
-            let model_moe_cache = get_lh_val("moe-cache-mib")
-                .or_else(|| get_long_val("moe-cache-mib"))
-                .and_then(|v| {
-                    v.as_str().map_or_else(
-                        || {
-                            v.as_u64().or_else(|| {
-                                #[allow(clippy::cast_sign_loss)]
-                                v.as_i64().map(|i| i as u64)
-                            })
-                        },
-                        |s| s.parse::<u64>().ok(),
-                    )
-                });
-            if let Some(moe_mib) = model_moe_cache {
-                current_preset.push(format!("moe-cache-mib = {moe_mib}"));
-            }
-
-            let model_n_cpu_moe = get_lh_val("n-cpu-moe")
-                .or_else(|| get_long_val("n-cpu-moe"))
-                .and_then(|v| {
-                    v.as_str().map_or_else(
-                        || {
-                            v.as_u64().or_else(|| {
-                                #[allow(clippy::cast_sign_loss)]
-                                v.as_i64().map(|i| i as u64)
-                            })
-                        },
-                        |s| s.parse::<u64>().ok(),
-                    )
-                });
-            if let Some(ncmoe) = model_n_cpu_moe {
-                current_preset.push(format!("n-cpu-moe = {ncmoe}"));
-            }
-
-            if use_vision && let Some(ref mm) = mmproj_file {
-                current_preset.push(format!(
-                    "mmproj = {}",
-                    mm.to_string_lossy()
-                        .replace('\\', "/")
-                        .replace(['\n', '\r'], " ")
-                ));
-            }
-
-            if use_draft && let Some(ref df) = draft_file {
-                let df_stem = df
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                let mut draft_config = HashMap::new();
-                for js in &toml_files {
-                    let js_stem = js
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_lowercase();
-                    if df_stem.starts_with(&js_stem) {
-                        draft_config = crate::config::load_toml_silent(js);
-                        break;
-                    }
-                }
-
-                let get_draft_lh = |key: &str| -> Option<&serde_json::Value> {
-                    draft_config.get("llama-herd").and_then(|lh| lh.get(key))
-                };
-                let get_draft_long = |key: &str| -> Option<&serde_json::Value> {
-                    draft_config
-                        .get("llama-server-long")
-                        .and_then(|l| l.get(key))
-                        .or_else(|| draft_config.get(key))
-                };
-
-                let default_spec = default_spec_type_for_draft(df);
-                let mut spec_type = get_lh_val("spec-type")
-                    .or_else(|| get_long_val("spec-type"))
-                    .or_else(|| get_draft_lh("spec-type"))
-                    .or_else(|| get_draft_long("spec-type"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(default_spec);
-                if spec_type == "mtp" {
-                    spec_type = "draft-mtp";
-                }
-
-                let spec_draft_n_max = get_lh_val("spec-draft-n-max")
-                    .or_else(|| get_long_val("spec-draft-n-max"))
-                    .or_else(|| get_draft_lh("spec-draft-n-max"))
-                    .or_else(|| get_draft_long("spec-draft-n-max"))
-                    .and_then(|v| {
-                        v.as_str().map_or_else(
-                            || {
-                                v.as_u64().or_else(|| {
-                                    #[allow(clippy::cast_sign_loss)]
-                                    v.as_i64().map(|i| i as u64)
-                                })
-                            },
-                            |s| s.parse::<u64>().ok(),
-                        )
-                    })
-                    .unwrap_or(4);
-                let spec_draft_p_min = get_lh_val("spec-draft-p-min")
-                    .or_else(|| get_long_val("spec-draft-p-min"))
-                    .or_else(|| get_draft_lh("spec-draft-p-min"))
-                    .or_else(|| get_draft_long("spec-draft-p-min"))
-                    .and_then(|v| {
-                        v.as_str().map_or_else(
-                            || {
-                                v.as_f64().or_else(|| {
-                                    #[allow(clippy::cast_precision_loss)]
-                                    v.as_i64().map(|i| i as f64)
-                                })
-                            },
-                            |s| s.parse::<f64>().ok(),
-                        )
-                    })
-                    .unwrap_or(0.0);
-
-                let draft_ngl_val = get_draft_lh("gpu-layers-draft")
-                    .or_else(|| get_draft_long("gpu-layers-draft"))
-                    .or_else(|| get_draft_lh("ngld"))
-                    .or_else(|| get_draft_long("ngld"))
-                    .or_else(|| get_draft_lh("n-gpu-layers"))
-                    .or_else(|| get_draft_long("n-gpu-layers"))
-                    .or_else(|| get_draft_lh("ngl"))
-                    .or_else(|| get_draft_long("ngl"))
-                    .and_then(|v| {
-                        v.as_str()
-                            .map(ToOwned::to_owned)
-                            .or_else(|| v.as_i64().map(|i| i.to_string()))
-                    });
-
-                let draft_total_layers = get_draft_lh("total-layers")
-                    .or_else(|| get_draft_long("total-layers"))
-                    .and_then(|v| v.as_u64().and_then(|i| usize::try_from(i).ok()));
-
-                let mut d_ngl = draft_ngl_val.as_ref().map_or_else(
-                    || draft_total_layers.map_or_else(|| "auto".to_owned(), |t| t.to_string()),
-                    |val_str| crate::config::calculate_ngl(val_str, "auto", draft_total_layers),
-                );
-                if d_ngl == "auto"
-                    && let Some(total) = draft_total_layers
-                {
-                    d_ngl = total.to_string();
-                }
-
-                current_preset.push(format!(
-                    "model-draft = {}",
-                    df.to_string_lossy()
-                        .replace('\\', "/")
-                        .replace(['\n', '\r'], " ")
-                ));
-                current_preset.push(format!("spec-type = {spec_type}"));
-                current_preset.push(format!("spec-draft-n-max = {spec_draft_n_max}"));
-                current_preset.push(format!("spec-draft-p-min = {spec_draft_p_min}"));
-                if let Some(n_ubatch) = get_lh_val("spec-draft-n-ubatch")
-                    .or_else(|| get_long_val("spec-draft-n-ubatch"))
-                    .or_else(|| get_draft_lh("spec-draft-n-ubatch"))
-                    .or_else(|| get_draft_long("spec-draft-n-ubatch"))
-                    .and_then(|v| {
-                        v.as_str().map_or_else(
-                            || {
-                                v.as_u64().or_else(|| {
-                                    #[allow(clippy::cast_sign_loss)]
-                                    v.as_i64().map(|i| i as u64)
-                                })
-                            },
-                            |s| s.parse::<u64>().ok(),
-                        )
-                    })
-                {
-                    current_preset.push(format!("spec-draft-n-ubatch = {n_ubatch}"));
-                }
-                if let Some(sampling) = get_lh_val("spec-draft-sampling")
-                    .or_else(|| get_long_val("spec-draft-sampling"))
-                    .or_else(|| get_draft_lh("spec-draft-sampling"))
-                    .or_else(|| get_draft_long("spec-draft-sampling"))
+            },
+            |obj| {
+                obj.get(variant_id)
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                {
-                    current_preset.push(format!("spec-draft-sampling = {sampling}"));
-                }
-                current_preset.push(format!("gpu-layers-draft = {d_ngl}"));
+                    .map(ToOwned::to_owned)
+            },
+        )
+    };
+
+    let base_name = get_variant_custom_name("base").unwrap_or_else(|| clean_name.to_owned());
+    let mut candidates = vec![("base", base_name.clone(), false, false)];
+    if has_mmproj {
+        let vis_name = get_variant_custom_name("vision")
+            .unwrap_or_else(|| insert_variant_suffix(clean_name, "vision"));
+        candidates.push(("vision", vis_name, false, true));
+    }
+    if has_draft {
+        let draft_name = get_variant_custom_name("draft")
+            .unwrap_or_else(|| insert_variant_suffix(clean_name, "draft"));
+        candidates.push(("draft", draft_name, true, false));
+    }
+    if has_draft && has_mmproj {
+        let dv_name = get_variant_custom_name("draft-vision")
+            .unwrap_or_else(|| insert_variant_suffix(clean_name, "draft-vision"));
+        candidates.push(("draft-vision", dv_name, true, true));
+    }
+
+    let variants_val = config_merged_val(config, "variants");
+    if variants_val.is_none() {
+        return candidates;
+    }
+    let enabled = parse_variants_value(variants_val);
+    if enabled.iter().any(|v| v == "all") {
+        return candidates;
+    }
+    let filtered: Vec<(&'static str, String, bool, bool)> = candidates
+        .into_iter()
+        .filter(|(id, _, _, _)| enabled.iter().any(|v| v == *id))
+        .collect();
+    if filtered.is_empty() {
+        vec![("base", base_name, false, false)]
+    } else {
+        filtered
+    }
+}
+
+fn append_ini_tensor_split_and_fit<S: std::hash::BuildHasher, GS: std::hash::BuildHasher>(
+    current_preset: &mut Vec<String>,
+    config: &HashMap<String, serde_json::Value, S>,
+    global_config: &HashMap<String, serde_json::Value, GS>,
+    auto_tensor_split: Option<&str>,
+) {
+    let single_device = crate::launcher::is_single_gpu_device(global_config);
+
+    let config_ts = config_merged_val(config, "tensor-split")
+        .or_else(|| config_long_val(global_config, "tensor-split"))
+        .and_then(|v| v.as_str().map(|s| s.trim().to_owned()))
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+    let tensor_split = config_ts.or_else(|| {
+        if single_device {
+            None
+        } else {
+            auto_tensor_split.map(ToOwned::to_owned)
+        }
+    });
+
+    let emit_fit = |out: &mut Vec<String>, default_fit: Option<&str>| {
+        let fit_opt = config_merged_val(config, "fit")
+            .or_else(|| config_long_val(global_config, "fit"))
+            .and_then(|v| {
+                v.as_str().map_or_else(
+                    || {
+                        v.as_bool()
+                            .map(|b| if b { "on".to_owned() } else { "off".to_owned() })
+                    },
+                    sanitize_ini_value,
+                )
+            })
+            .or_else(|| default_fit.map(ToOwned::to_owned));
+        let Some(fit_val) = fit_opt else {
+            return;
+        };
+        let fitt_target = config_merged_val(config, "fitt")
+            .or_else(|| config_long_val(global_config, "fitt"))
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(sanitize_ini_value)
+                    .or_else(|| json_to_i64(v).map(|i| i.to_string()))
+            })
+            .unwrap_or_else(|| "1024".to_owned());
+        out.push(format!("fit = {fit_val}"));
+        out.push(format!("fitt = {fitt_target}"));
+    };
+
+    if let Some(ts) = tensor_split.as_deref().and_then(sanitize_ini_value)
+        && !ts.is_empty()
+        && ts != "none"
+    {
+        current_preset.push(format!("tensor-split = {ts}"));
+        emit_fit(current_preset, Some("on"));
+    } else {
+        emit_fit(current_preset, None);
+    }
+}
+
+fn append_ini_passthrough_options<S: std::hash::BuildHasher>(
+    current_preset: &mut Vec<String>,
+    config: &HashMap<String, serde_json::Value, S>,
+) {
+    let write_long_option = |k: &str, val: &serde_json::Value, out: &mut Vec<String>| {
+        if crate::config::is_restricted_key(k) {
+            return;
+        }
+        let Some(safe_key) = sanitize_ini_value(k) else {
+            return;
+        };
+        if let Some(formatted) = format_ini_json_value(val) {
+            out.push(format!("{safe_key} = {formatted}"));
+        }
+    };
+
+    let mut sorted_root_keys: Vec<&String> = config.keys().collect();
+    sorted_root_keys.sort();
+    for k in sorted_root_keys {
+        if k == "llama-herd" || k == "llama-server-short" || k == "llama-server-long" {
+            continue;
+        }
+        write_long_option(k, &config[k], current_preset);
+    }
+
+    if let Some(long_obj) = config.get("llama-server-long").and_then(|v| v.as_object()) {
+        let mut sorted_long_keys: Vec<&String> = long_obj.keys().collect();
+        sorted_long_keys.sort();
+        for k in sorted_long_keys {
+            write_long_option(k, &long_obj[k], current_preset);
+        }
+    }
+
+    if let Some(short_obj) = config.get("llama-server-short").and_then(|v| v.as_object()) {
+        let mut sorted_short_keys: Vec<&String> = short_obj.keys().collect();
+        sorted_short_keys.sort();
+        for k in sorted_short_keys {
+            if crate::config::is_restricted_short_key(k) {
+                continue;
+            }
+            if let Some(safe_key) = sanitize_ini_value(k)
+                && let Some(formatted) = format_ini_json_value(&short_obj[k])
+            {
+                current_preset.push(format!("{safe_key} = {formatted}"));
+            }
+        }
+    }
+}
+
+fn append_ini_speculative_options<S: std::hash::BuildHasher>(
+    current_preset: &mut Vec<String>,
+    config: &HashMap<String, serde_json::Value, S>,
+    draft_file: Option<&PathBuf>,
+    toml_files: &[PathBuf],
+    use_draft: bool,
+) {
+    if use_draft && let Some(df) = draft_file {
+        let df_stem = df
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let draft_config = get_model_toml_config(&df_stem, toml_files).unwrap_or_default();
+
+        let default_spec = default_spec_type_for_draft(df);
+        let mut spec_type = config_merged_val(config, "spec-type")
+            .or_else(|| config_merged_val(&draft_config, "spec-type"))
+            .and_then(|v| v.as_str())
+            .and_then(sanitize_ini_value)
+            .unwrap_or_else(|| default_spec.to_owned());
+        if spec_type == "mtp" {
+            "draft-mtp".clone_into(&mut spec_type);
+        }
+
+        let spec_draft_n_max = config_merged_val(config, "spec-draft-n-max")
+            .or_else(|| config_merged_val(&draft_config, "spec-draft-n-max"))
+            .and_then(json_to_u64)
+            .unwrap_or(4);
+        let spec_draft_p_min = config_merged_val(config, "spec-draft-p-min")
+            .or_else(|| config_merged_val(&draft_config, "spec-draft-p-min"))
+            .and_then(json_to_f64)
+            .unwrap_or(0.0);
+
+        let draft_ngl_val = config_merged_val(config, "gpu-layers-draft")
+            .or_else(|| config_merged_val(config, "draft-ngl"))
+            .or_else(|| config_merged_val(config, "ngld"))
+            .or_else(|| config_merged_val(&draft_config, "gpu-layers-draft"))
+            .or_else(|| config_merged_val(&draft_config, "ngld"))
+            .or_else(|| config_merged_val(&draft_config, "n-gpu-layers"))
+            .or_else(|| config_merged_val(&draft_config, "ngl"))
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(sanitize_ini_value)
+                    .or_else(|| json_to_i64(v).map(|i| i.to_string()))
+            });
+
+        let draft_total_layers = config_merged_val(&draft_config, "total-layers")
+            .and_then(|v| v.as_u64().and_then(|i| usize::try_from(i).ok()));
+
+        let d_ngl = draft_ngl_val.as_deref().map_or_else(
+            || "auto".to_owned(),
+            |val_str| crate::config::calculate_ngl(val_str, "auto", draft_total_layers),
+        );
+
+        let df_normalized = df.to_string_lossy().replace('\\', "/");
+        if let Some(safe_df) = sanitize_ini_value(&df_normalized) {
+            current_preset.push(format!("model-draft = {safe_df}"));
+        }
+        current_preset.push(format!("spec-type = {spec_type}"));
+        current_preset.push(format!("spec-draft-n-max = {spec_draft_n_max}"));
+        current_preset.push(format!("spec-draft-p-min = {spec_draft_p_min}"));
+        if let Some(n_ubatch) = config_merged_val(config, "spec-draft-n-ubatch")
+            .or_else(|| config_merged_val(&draft_config, "spec-draft-n-ubatch"))
+            .and_then(json_to_u64)
+        {
+            current_preset.push(format!("spec-draft-n-ubatch = {n_ubatch}"));
+        }
+        if let Some(sampling) = config_merged_val(config, "spec-draft-sampling")
+            .or_else(|| config_merged_val(&draft_config, "spec-draft-sampling"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(sanitize_ini_value)
+        {
+            current_preset.push(format!("spec-draft-sampling = {sampling}"));
+        }
+        current_preset.push(format!("gpu-layers-draft = {d_ngl}"));
+        return;
+    }
+
+    // Draftless speculative decoding (e.g. ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, ngram-cache)
+    if let Some(spec_type) = config_merged_val(config, "spec-type")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.to_ascii_lowercase().starts_with("ngram-"))
+        .and_then(sanitize_ini_value)
+    {
+        current_preset.push(format!("spec-type = {spec_type}"));
+        if let Some(n_max) = config_merged_val(config, "spec-draft-n-max").and_then(json_to_u64) {
+            current_preset.push(format!("spec-draft-n-max = {n_max}"));
+        }
+        if let Some(p_min) = config_merged_val(config, "spec-draft-p-min").and_then(json_to_f64) {
+            current_preset.push(format!("spec-draft-p-min = {p_min}"));
+        }
+        if let Some(n_ubatch) =
+            config_merged_val(config, "spec-draft-n-ubatch").and_then(json_to_u64)
+        {
+            current_preset.push(format!("spec-draft-n-ubatch = {n_ubatch}"));
+        }
+        if let Some(sampling) = config_merged_val(config, "spec-draft-sampling")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(sanitize_ini_value)
+        {
+            current_preset.push(format!("spec-draft-sampling = {sampling}"));
+        }
+    }
+}
+
+/// Generates a `models-preset.ini` file dynamically by scanning the models directory.
+///
+/// # Errors
+///
+/// Returns an `std::io::Error` if the models directory cannot be read or if the output file cannot be written.
+pub fn generate_presets_ini<S: std::hash::BuildHasher + Default>(
+    models_dir: &Path,
+    output_path: &Path,
+    global_config: &HashMap<String, serde_json::Value, S>,
+) -> Result<PathBuf, std::io::Error> {
+    let scanned = scan_models_dir_assets(models_dir)?;
+
+    let mut lines = Vec::new();
+    append_global_ini_section(&mut lines, global_config);
+
+    let gpus = scan_gpu_topology();
+    let auto_tensor_split = calculate_tensor_split(&gpus, 0.12);
+    let mut seen_sections = std::collections::HashSet::new();
+
+    for model_path in &scanned.main_models {
+        let assets = discover_assets(model_path, models_dir);
+        let clean_name = clean_model_id(model_path);
+
+        let mmproj_val = config_merged_val(&assets.config, "mmproj");
+        let mmproj_file =
+            resolve_mmproj_setting(mmproj_val, models_dir, model_path, &scanned.mmproj_files);
+
+        let draft_val = config_merged_val(&assets.config, "draft");
+        let draft_file =
+            resolve_draft_setting(draft_val, models_dir, model_path, &scanned.draft_files);
+
+        let presets_to_generate = resolve_variant_candidates(
+            &assets.config,
+            &clean_name,
+            mmproj_file.is_some(),
+            draft_file.is_some(),
+        );
+
+        for (variant_id, raw_preset_name, use_draft, use_vision) in presets_to_generate {
+            let safe_preset_name = sanitize_ini_value(&raw_preset_name).unwrap_or_else(|| {
+                raw_preset_name
+                    .chars()
+                    .filter(|c| !c.is_control() && *c != '[' && *c != ']')
+                    .collect()
+            });
+            if safe_preset_name.is_empty() || !seen_sections.insert(safe_preset_name.clone()) {
+                continue;
             }
 
-            current_preset.push(String::new());
+            let mut variant_config = assets.config.clone();
+            crate::config::apply_variant_overrides_to_toml(&mut variant_config, variant_id);
 
-            lines.extend(current_preset);
+            let variant_mmproj = if use_vision {
+                resolve_mmproj_setting(
+                    config_merged_val(&variant_config, "mmproj"),
+                    models_dir,
+                    model_path,
+                    &scanned.mmproj_files,
+                )
+            } else {
+                None
+            };
+            let variant_draft = if use_draft {
+                resolve_draft_setting(
+                    config_merged_val(&variant_config, "draft"),
+                    models_dir,
+                    model_path,
+                    &scanned.draft_files,
+                )
+            } else {
+                None
+            };
+
+            let section_lines = build_preset_section_lines(
+                &safe_preset_name,
+                model_path,
+                assets.jinja_template.as_deref(),
+                &variant_config,
+                global_config,
+                auto_tensor_split.as_deref(),
+                variant_mmproj.as_ref(),
+                variant_draft.as_ref(),
+                &scanned.toml_files,
+                use_draft,
+            );
+            lines.extend(section_lines);
         }
     }
 
@@ -1136,464 +1162,239 @@ pub fn generate_presets_ini<S: std::hash::BuildHasher + Default>(
     Ok(output_path.to_path_buf())
 }
 
-/// Represents the GPU driver/subsystem framework.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum DriverType {
-    /// NVIDIA CUDA driver interface.
-    Cuda,
-    /// AMD `ROCm` driver interface.
-    Rocm,
-    /// Windows Display Driver Model interface.
-    Wddm,
-    /// Unknown or unsupported driver.
-    Unknown,
-}
-
-/// Represents details of a scanned GPU device in the system topology.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct GpuDevice {
-    /// Device index relative to driver/system enumeration.
-    pub index: usize,
-    /// Device product or model name.
-    pub name: String,
-    /// Total VRAM capacity in Megabytes (MiB).
-    pub total_vram_mb: u64,
-    /// Free/available VRAM capacity in Megabytes (MiB).
-    pub free_vram_mb: u64,
-    /// Detected driver framework type.
-    pub driver_type: DriverType,
-}
-
-fn parse_vram_mb(s: &str) -> u64 {
-    let s_clean = s.trim().to_lowercase();
-    if s_clean.is_empty() {
-        return 0;
+fn append_ini_sampling_and_reasoning<S: std::hash::BuildHasher, GS: std::hash::BuildHasher>(
+    current_preset: &mut Vec<String>,
+    config: &HashMap<String, serde_json::Value, S>,
+    global_config: &HashMap<String, serde_json::Value, GS>,
+    auto_tensor_split: Option<&str>,
+) {
+    if let Some(temp) = config_merged_val(config, "temp").and_then(json_to_f64) {
+        current_preset.push(format!("temp = {temp}"));
     }
-    let is_gb = s_clean.contains("gb") || s_clean.contains("gib");
-    let num_str: String = s_clean
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-
-    if let Ok(val) = num_str.parse::<f64>() {
-        if is_gb {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            return (val * 1024.0) as u64;
-        }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let raw_val = val as u64;
-        if raw_val > 100_000_000 {
-            return raw_val / (1024 * 1024);
-        }
-        return raw_val;
+    if let Some(top_p) = config_merged_val(config, "top-p").and_then(json_to_f64) {
+        current_preset.push(format!("top-p = {top_p}"));
     }
-    0
-}
-
-/// Parses CSV output from `nvidia-smi`.
-///
-/// Expects lines formatted as: `index, name, memory.total, memory.free`
-#[must_use]
-pub fn parse_nvidia_smi_output(output: &str) -> Vec<GpuDevice> {
-    let mut devices = Vec::new();
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let parts: Vec<&str> = trimmed.split(',').collect();
-        if parts.len() < 4 {
-            continue;
-        }
-        let index_str = parts[0].trim();
-        if index_str.to_lowercase().starts_with("index") {
-            continue;
-        }
-        let Ok(index) = index_str.parse::<usize>() else {
-            continue;
-        };
-        let name = parts[1].trim().to_owned();
-        let total_vram_mb = parse_vram_mb(parts[2]);
-        let free_vram_mb = parse_vram_mb(parts[3]);
-
-        devices.push(GpuDevice {
-            index,
-            name,
-            total_vram_mb,
-            free_vram_mb,
-            driver_type: DriverType::Cuda,
-        });
+    if let Some(top_k) = config_merged_val(config, "top-k").and_then(json_to_i64) {
+        current_preset.push(format!("top-k = {top_k}"));
     }
-    devices
-}
+    if let Some(checkpoints) = config_merged_val(config, "ctx-checkpoints").and_then(json_to_i64) {
+        current_preset.push(format!("ctx-checkpoints = {checkpoints}"));
+    }
+    if let Some(step) = config_merged_val(config, "checkpoint-min-step").and_then(json_to_i64) {
+        current_preset.push(format!("checkpoint-min-step = {step}"));
+    }
 
-/// Parses CLI or CSV output from `rocm-smi`.
-#[allow(
-    clippy::too_many_lines,
-    clippy::items_after_statements,
-    clippy::manual_let_else,
-    clippy::collapsible_if
-)]
-#[must_use]
-pub fn parse_rocm_smi_output(output: &str) -> Vec<GpuDevice> {
-    let mut csv_devices = Vec::new();
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('=') {
-            continue;
+    for float_key in ["min-p", "repeat-penalty", "dry-multiplier", "dry-base"] {
+        if let Some(val) = config_merged_val(config, float_key).and_then(json_to_f64) {
+            current_preset.push(format!("{float_key} = {val}"));
         }
-        let parts: Vec<&str> = trimmed.split(',').collect();
-        if parts.len() >= 4 {
-            let index_str = parts[0].trim();
-            if index_str.to_lowercase().starts_with("gpu")
-                || index_str.to_lowercase().starts_with("index")
-            {
-                if index_str.parse::<usize>().is_err() {
-                    continue;
-                }
-            }
-            if let Ok(index) = index_str.parse::<usize>() {
-                let name = parts[1].trim().to_owned();
-                let total_vram_mb = parse_vram_mb(parts[2]);
-                let free_vram_mb = parse_vram_mb(parts[3]);
-                csv_devices.push(GpuDevice {
-                    index,
-                    name,
-                    total_vram_mb,
-                    free_vram_mb,
-                    driver_type: DriverType::Rocm,
-                });
-            }
+    }
+    for int_key in [
+        "repeat-last-n",
+        "dry-allowed-length",
+        "dry-penalty-last-n",
+        "reasoning-budget",
+    ] {
+        if let Some(val) = config_merged_val(config, int_key).and_then(json_to_i64) {
+            current_preset.push(format!("{int_key} = {val}"));
         }
     }
 
-    if !csv_devices.is_empty() {
-        return csv_devices;
-    }
-
-    struct RocmEntry {
-        name: Option<String>,
-        total: Option<u64>,
-        free: Option<u64>,
-        used: Option<u64>,
-    }
-
-    let mut map: HashMap<usize, RocmEntry> = HashMap::new();
-
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('=') {
-            continue;
-        }
-
-        let key_val_split: Vec<&str> = trimmed.splitn(2, ':').collect();
-        if key_val_split.len() < 2 {
-            continue;
-        }
-
-        let prefix = key_val_split[0].trim();
-        let val_str = key_val_split[1].trim();
-
-        let mut gpu_idx = None;
-        if let Some(start) = prefix.find("GPU[")
-            && let Some(end) = prefix[start..].find(']')
-        {
-            if let Ok(idx) = prefix[start + 4..start + end].parse::<usize>() {
-                gpu_idx = Some(idx);
-            }
-        } else if prefix.to_lowercase().starts_with("gpu") {
-            let parts: Vec<&str> = prefix.split_whitespace().collect();
-            if parts.len() >= 2 {
-                if let Ok(idx) = parts[1]
-                    .trim_matches(|c: char| !c.is_ascii_digit())
-                    .parse::<usize>()
-                {
-                    gpu_idx = Some(idx);
-                }
-            }
-        }
-
-        let idx = match gpu_idx {
-            Some(i) => i,
-            None => continue,
-        };
-
-        let (sub_key, val) = if val_str.contains(':') {
-            let parts: Vec<&str> = val_str.splitn(2, ':').collect();
-            (parts[0].trim().to_lowercase(), parts[1].trim())
-        } else {
-            (prefix.to_lowercase(), val_str)
-        };
-
-        let entry = map.entry(idx).or_insert_with(|| RocmEntry {
-            name: None,
-            total: None,
-            free: None,
-            used: None,
-        });
-
-        if sub_key.contains("name") || sub_key.contains("series") {
-            entry.name = Some(val.to_owned());
-        } else if sub_key.contains("free") {
-            entry.free = Some(parse_vram_mb(val));
-        } else if sub_key.contains("used") {
-            entry.used = Some(parse_vram_mb(val));
-        } else if sub_key.contains("total") {
-            entry.total = Some(parse_vram_mb(val));
-        }
-    }
-
-    let mut indices: Vec<usize> = map.keys().copied().collect();
-    indices.sort_unstable();
-
-    let mut devices = Vec::new();
-    for idx in indices {
-        if let Some(entry) = map.remove(&idx) {
-            let total = entry.total.unwrap_or(0);
-            let free = entry
-                .free
-                .unwrap_or_else(|| total.saturating_sub(entry.used.unwrap_or(0)));
-            devices.push(GpuDevice {
-                index: idx,
-                name: entry.name.unwrap_or_else(|| format!("ROCm GPU {idx}")),
-                total_vram_mb: total,
-                free_vram_mb: free,
-                driver_type: DriverType::Rocm,
-            });
-        }
-    }
-
-    devices
-}
-
-/// Parses Windows WDDM video controller output (e.g. from PowerShell or WMIC).
-#[allow(clippy::too_many_lines, clippy::manual_let_else)]
-#[must_use]
-pub fn parse_wddm_output(output: &str) -> Vec<GpuDevice> {
-    let mut devices = Vec::new();
-    let mut auto_idx = 0;
-
-    for line in output.lines() {
-        let trimmed = line.trim().trim_matches('"');
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-
-        let lower = trimmed.to_lowercase();
-        if lower.starts_with("name") && lower.contains("adapterram") {
-            continue;
-        }
-
-        let parts: Vec<&str> = trimmed
-            .split(',')
-            .map(|p| p.trim().trim_matches('"'))
-            .collect();
-
-        if parts.len() >= 4 {
-            if let Ok(idx) = parts[0].parse::<usize>() {
-                let name = parts[1].to_owned();
-                let total = parse_vram_mb(parts[2]);
-                let free = parse_vram_mb(parts[3]);
-                devices.push(GpuDevice {
-                    index: idx,
-                    name,
-                    total_vram_mb: total,
-                    free_vram_mb: free,
-                    driver_type: DriverType::Wddm,
-                });
-            }
-        } else if parts.len() == 3 {
-            if let Ok(idx) = parts[0].parse::<usize>() {
-                let name = parts[1].to_owned();
-                let total = parse_vram_mb(parts[2]);
-                devices.push(GpuDevice {
-                    index: idx,
-                    name,
-                    total_vram_mb: total,
-                    free_vram_mb: total,
-                    driver_type: DriverType::Wddm,
-                });
-            } else {
-                let name = parts[0].to_owned();
-                let total = parse_vram_mb(parts[1]);
-                let free = parse_vram_mb(parts[2]);
-                devices.push(GpuDevice {
-                    index: auto_idx,
-                    name,
-                    total_vram_mb: total,
-                    free_vram_mb: free,
-                    driver_type: DriverType::Wddm,
-                });
-                auto_idx += 1;
-            }
-        } else if parts.len() == 2 {
-            let name = parts[0].to_owned();
-            let total = parse_vram_mb(parts[1]);
-            if !name.is_empty() && (total > 0 || !name.to_lowercase().contains("name")) {
-                devices.push(GpuDevice {
-                    index: auto_idx,
-                    name,
-                    total_vram_mb: total,
-                    free_vram_mb: total,
-                    driver_type: DriverType::Wddm,
-                });
-                auto_idx += 1;
-            }
-        }
-    }
-
-    if !devices.is_empty() {
-        return devices;
-    }
-
-    let mut current_name = None;
-    let mut current_ram = None;
-    let mut kv_idx = 0;
-
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            if let Some(name) = current_name.take() {
-                let total = current_ram.take().unwrap_or(0);
-                devices.push(GpuDevice {
-                    index: kv_idx,
-                    name,
-                    total_vram_mb: total,
-                    free_vram_mb: total,
-                    driver_type: DriverType::Wddm,
-                });
-                kv_idx += 1;
-            }
-            continue;
-        }
-
-        if let Some((key, val)) = trimmed.split_once(':') {
-            let k = key.trim().to_lowercase();
-            let v = val.trim();
-            if k == "name" || k == "caption" {
-                if let Some(name) = current_name.take() {
-                    let total = current_ram.take().unwrap_or(0);
-                    devices.push(GpuDevice {
-                        index: kv_idx,
-                        name,
-                        total_vram_mb: total,
-                        free_vram_mb: total,
-                        driver_type: DriverType::Wddm,
-                    });
-                    kv_idx += 1;
-                }
-                current_name = Some(v.to_owned());
-            } else if k == "adapterram" || k == "dedicatedvideomemory" {
-                current_ram = Some(parse_vram_mb(v));
-            }
-        }
-    }
-
-    if let Some(name) = current_name {
-        let total = current_ram.unwrap_or(0);
-        devices.push(GpuDevice {
-            index: kv_idx,
-            name,
-            total_vram_mb: total,
-            free_vram_mb: total,
-            driver_type: DriverType::Wddm,
-        });
-    }
-
-    devices
-}
-
-/// Scans the system GPU topology by querying available hardware drivers (`CUDA`, `ROCm`, `WDDM`).
-///
-/// Order of attempts:
-/// 1. `nvidia-smi`
-/// 2. `rocm-smi`
-/// 3. Windows WDDM (`Get-CimInstance Win32_VideoController`)
-/// 4. Fallback (empty `Vec`)
-#[must_use]
-pub fn scan_gpu_topology() -> Vec<GpuDevice> {
-    if let Ok(output) = std::process::Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=index,name,memory.total,memory.free",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        && output.status.success()
+    if let Some(dsb) = config_merged_val(config, "dry-sequence-breaker")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(sanitize_ini_value)
     {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let devices = parse_nvidia_smi_output(&stdout);
-        if !devices.is_empty() {
-            return devices;
-        }
+        current_preset.push(format!("dry-sequence-breaker = {dsb}"));
     }
 
-    if let Ok(output) = std::process::Command::new("rocm-smi")
-        .args(["--showid", "--showmeminfo"])
-        .output()
-        && output.status.success()
+    append_ini_tensor_split_and_fit(current_preset, config, global_config, auto_tensor_split);
+
+    let reasoning = config_merged_val(config, "reasoning")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .and_then(sanitize_ini_value)
+        .unwrap_or_else(|| "auto".to_owned());
+    let explicit_rf = config_merged_val(config, "reasoning-format")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(sanitize_ini_value);
+
+    if reasoning != "auto" {
+        current_preset.push(format!("reasoning = {reasoning}"));
+    }
+    if let Some(rf) = explicit_rf {
+        current_preset.push(format!("reasoning-format = {rf}"));
+    } else if reasoning == "on" {
+        current_preset.push("reasoning-format = deepseek".to_owned());
+    }
+    if let Some(re) = config_merged_val(config, "reasoning-effort")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(sanitize_ini_value)
     {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let devices = parse_rocm_smi_output(&stdout);
-        if !devices.is_empty() {
-            return devices;
+        current_preset.push(format!("reasoning-effort = {re}"));
+    }
+    if let Some(rp_val) = config_merged_val(config, "reasoning-preserve") {
+        if let Some(b) = rp_val.as_bool() {
+            current_preset.push(format!("reasoning-preserve = {b}"));
+        } else if let Some(s) = rp_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            let normalized = match s.to_lowercase().as_str() {
+                "true" | "on" | "1" => Some("true"),
+                "false" | "off" | "0" => Some("false"),
+                _ => None,
+            };
+            if let Some(norm) = normalized {
+                current_preset.push(format!("reasoning-preserve = {norm}"));
+            }
         }
     }
-
-    if cfg!(target_os = "windows")
-        && let Ok(output) = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "Get-CimInstance Win32_VideoController | Select-Object Name, AdapterRAM | ConvertTo-Csv -NoTypeInformation",
-            ])
-            .output()
-        && output.status.success()
-    {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let devices = parse_wddm_output(&stdout);
-        if !devices.is_empty() {
-            return devices;
-        }
-    }
-
-    Vec::new()
 }
 
-/// Calculates the multi-GPU tensor split ratio string based on effective VRAM and headroom percentage.
-#[allow(clippy::cast_precision_loss)]
-#[must_use]
-pub fn calculate_tensor_split(gpus: &[GpuDevice], headroom_pct: f64) -> Option<String> {
-    if gpus.len() < 2 {
-        return None;
+#[allow(clippy::too_many_arguments)]
+fn build_preset_section_lines<S: std::hash::BuildHasher, GS: std::hash::BuildHasher>(
+    preset_name: &str,
+    model_path: &Path,
+    jinja_template: Option<&Path>,
+    config: &HashMap<String, serde_json::Value, S>,
+    global_config: &HashMap<String, serde_json::Value, GS>,
+    auto_tensor_split: Option<&str>,
+    mmproj_file: Option<&PathBuf>,
+    draft_file: Option<&PathBuf>,
+    toml_files: &[PathBuf],
+    use_draft: bool,
+) -> Vec<String> {
+    let mut current_preset = Vec::new();
+    current_preset.push(format!("; --- {preset_name} ---"));
+    current_preset.push(format!("[{preset_name}]"));
+
+    let model_norm = model_path.to_string_lossy().replace('\\', "/");
+    if let Some(safe_model) = sanitize_ini_value(&model_norm) {
+        current_preset.push(format!("model = {safe_model}"));
     }
 
-    let headroom = if headroom_pct <= 0.0 || headroom_pct.is_nan() {
-        0.12
-    } else {
-        headroom_pct.clamp(0.05, 0.25)
-    };
-
-    let effective_vrams: Vec<f64> = gpus
-        .iter()
-        .map(|g| (g.total_vram_mb as f64) * (1.0 - headroom))
-        .collect();
-
-    let min_vram = effective_vrams
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    if min_vram <= 0.0 || min_vram.is_infinite() {
-        return None;
+    if let Some(template) = jinja_template {
+        let tmpl_norm = template.to_string_lossy().replace('\\', "/");
+        if let Some(safe_tmpl) = sanitize_ini_value(&tmpl_norm) {
+            current_preset.push(format!("chat-template-file = {safe_tmpl}"));
+        }
     }
 
-    let weights: Vec<String> = effective_vrams
-        .iter()
-        .map(|&vram| {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let w = (vram / min_vram).round() as u64;
-            w.max(1).to_string()
+    let ctx_size = config_merged_val(config, "ctx-size")
+        .and_then(|v| crate::config::parse_ctx(v).ok())
+        .unwrap_or(131_072);
+
+    let total_layers = config_merged_val(config, "total-layers")
+        .and_then(|v| v.as_u64().and_then(|i| usize::try_from(i).ok()));
+    let ngl_val = config_merged_val(config, "n-gpu-layers")
+        .or_else(|| config_merged_val(config, "ngl"))
+        .and_then(|v| {
+            v.as_str()
+                .and_then(sanitize_ini_value)
+                .or_else(|| json_to_i64(v).map(|i| i.to_string()))
         })
-        .collect();
+        .unwrap_or_else(|| "auto".to_owned());
+    let current_ngl = crate::config::calculate_ngl(&ngl_val, "auto", total_layers);
 
-    Some(weights.join(","))
+    current_preset.push(format!("ctx-size = {ctx_size}"));
+    current_preset.push(format!("n-gpu-layers = {current_ngl}"));
+
+    append_ini_sampling_and_reasoning(
+        &mut current_preset,
+        config,
+        global_config,
+        auto_tensor_split,
+    );
+
+    append_ini_passthrough_options(&mut current_preset, config);
+
+    let model_load_mode = config_merged_val(config, "load-mode").and_then(|v| v.as_str());
+    let model_mlock = config_merged_val(config, "mlock")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let model_no_mmap = config_merged_val(config, "no-mmap")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if let Some(lm) =
+        crate::launcher::resolve_load_mode(model_load_mode, model_mlock, model_no_mmap)
+        && let Some(safe_lm) = sanitize_ini_value(&lm)
+    {
+        current_preset.push(format!("load-mode = {safe_lm}"));
+    }
+
+    if let Some(moe_mib) = config_merged_val(config, "moe-cache-mib").and_then(json_to_u64) {
+        current_preset.push(format!("moe-cache-mib = {moe_mib}"));
+    }
+    if let Some(ncmoe) = config_merged_val(config, "n-cpu-moe").and_then(json_to_u64) {
+        current_preset.push(format!("n-cpu-moe = {ncmoe}"));
+    }
+
+    if let Some(mm) = mmproj_file {
+        let mm_norm = mm.to_string_lossy().replace('\\', "/");
+        if let Some(safe_mm) = sanitize_ini_value(&mm_norm) {
+            current_preset.push(format!("mmproj = {safe_mm}"));
+        }
+        let has_explicit_model_dev = config_merged_val(config, "mmproj-device")
+            .filter(|v| crate::config::is_safe_value(v))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if has_explicit_model_dev {
+            if let Some(dev) = extract_explicit_device(config_merged_val(config, "mmproj-device")) {
+                current_preset.push(format!("mmproj-device = {dev}"));
+            }
+        } else if let Some(dev) =
+            extract_explicit_device(config_long_val(global_config, "mmproj-device"))
+        {
+            current_preset.push(format!("mmproj-device = {dev}"));
+        }
+    }
+
+    append_ini_speculative_options(
+        &mut current_preset,
+        config,
+        draft_file,
+        toml_files,
+        use_draft,
+    );
+    current_preset.push(String::new());
+    current_preset
+}
+
+pub use crate::topology::*;
+
+#[cfg(test)]
+mod tests {
+    use super::append_ini_tensor_split_and_fit;
+    use std::collections::HashMap;
+
+    #[test]
+    fn test_ini_auto_tensor_split_suppression_by_global_device() {
+        let model_cfg: HashMap<String, serde_json::Value> = HashMap::new();
+
+        for multi_dev in ["", "auto", "AUTO", "all", "ALL", "CUDA0,CUDA1"] {
+            let mut global_cfg = HashMap::new();
+            global_cfg.insert("device".to_owned(), serde_json::json!(multi_dev));
+            let mut lines = Vec::new();
+            append_ini_tensor_split_and_fit(&mut lines, &model_cfg, &global_cfg, Some("1,1"));
+            assert!(
+                lines.iter().any(|l| l == "tensor-split = 1,1"),
+                "device={multi_dev:?} must allow auto tensor-split in INI: {lines:?}"
+            );
+        }
+
+        for single_dev in ["none", "NONE", "CUDA0", "Vulkan0"] {
+            let mut global_cfg = HashMap::new();
+            global_cfg.insert("device".to_owned(), serde_json::json!(single_dev));
+            let mut lines = Vec::new();
+            append_ini_tensor_split_and_fit(&mut lines, &model_cfg, &global_cfg, Some("1,1"));
+            assert!(
+                !lines.iter().any(|l| l.starts_with("tensor-split")),
+                "device={single_dev:?} must suppress auto tensor-split in INI: {lines:?}"
+            );
+        }
+    }
 }

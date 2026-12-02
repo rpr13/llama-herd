@@ -15,5 +15,7 @@ pub mod health;
 pub mod launcher;
 /// CLI wizard for setting up initial paths and settings.
 pub mod setup;
+/// System GPU topology discovery and multi-GPU tensor split calculations.
+pub mod topology;
 /// Text User Interface components and event loop.
 pub mod tui;

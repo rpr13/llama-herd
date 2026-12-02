@@ -67,3 +67,30 @@ fn test_serde_serialization() {
         }
     }
 }
+
+#[test]
+fn test_check_health_target_maps_wildcard_host_to_loopback() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let handle = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0_u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}",
+            );
+        }
+    });
+
+    let target = llama_herd::control::EndpointTarget {
+        host: "0.0.0.0".to_owned(),
+        port,
+        use_tls: false,
+        ssl_cert_file: None,
+        api_key: None,
+    };
+    let status = llama_herd::health::check_health_target(&target);
+    handle.join().expect("join");
+    assert_eq!(status, HealthState::Healthy);
+}

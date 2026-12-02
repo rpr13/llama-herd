@@ -100,6 +100,7 @@ fn test_option_injection_prevention() -> Result<(), Box<dyn std::error::Error>> 
         draft_model: None,
         draft_ngl: "".to_owned(),
         model_alias: None,
+        ..UserSettings::default()
     };
 
     let params = build_launch_parameters(
@@ -183,6 +184,106 @@ fn test_active_pid_tracking_file() -> Result<(), Box<dyn std::error::Error>> {
 
     // Restore environment override
     llama_herd::config::set_llama_herd_dir_override(None);
+
+    Ok(())
+}
+
+#[test]
+fn test_multi_instance_active_pids_preservation() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().to_path_buf();
+
+    llama_herd::config::set_llama_herd_dir_override(Some(path));
+
+    struct ResetDirGuard(Option<std::process::Child>);
+    impl Drop for ResetDirGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            llama_herd::config::set_llama_herd_dir_override(None);
+        }
+    }
+    let mut guard = ResetDirGuard(None);
+
+    let lh_dir = llama_herd::config::get_llama_herd_dir();
+    let pids_file = lh_dir.join("active_pids.txt");
+
+    let dead_owner_pid = 9_999_999;
+    let dead_server_pid = 9_999_998;
+    let legacy_entry = "77777";
+    let dead_owner_entry = format!("{dead_owner_pid}:{dead_server_pid}");
+
+    std::fs::write(&pids_file, format!("{legacy_entry}\n{dead_owner_entry}\n"))?;
+    llama_herd::launcher::kill_existing_servers();
+    assert!(!pids_file.exists());
+
+    use sysinfo::{ProcessesToUpdate, RefreshKind, System};
+    let mut alive_owner_opt = None;
+    if let Ok(mut sys) = System::new_with_specifics(RefreshKind::nothing()) {
+        sys.refresh_processes(ProcessesToUpdate::All, true);
+        let my_pid = std::process::id();
+        if let Some((other_pid, _)) = sys.processes().iter().find(|(p, proc)| {
+            p.as_u32() != my_pid
+                && proc
+                    .name()
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .contains("llama-herd")
+        }) {
+            alive_owner_opt = Some(other_pid.as_u32());
+        }
+    }
+
+    let alive_owner = if let Some(pid) = alive_owner_opt {
+        pid
+    } else {
+        let dummy_exe = dir.path().join(if cfg!(windows) {
+            "llama-herd.exe"
+        } else {
+            "llama-herd"
+        });
+        #[cfg(windows)]
+        let src_bin = "C:\\Windows\\System32\\PING.EXE";
+        #[cfg(not(windows))]
+        let src_bin = "/bin/sleep";
+
+        std::fs::copy(src_bin, &dummy_exe).expect("copy dummy llama-herd binary");
+
+        #[cfg(windows)]
+        let mut child_cmd = std::process::Command::new(&dummy_exe);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            child_cmd.args(["127.0.0.1", "-n", "10"]);
+            child_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+
+        #[cfg(not(windows))]
+        let mut child_cmd = std::process::Command::new(&dummy_exe);
+        #[cfg(not(windows))]
+        child_cmd.arg("10");
+
+        let child = child_cmd.spawn().expect("spawn dummy llama-herd child");
+        let id = child.id();
+        guard.0 = Some(child);
+        id
+    };
+
+    // Wait briefly for process to be recognized by OS process table
+    for _ in 0..20 {
+        if llama_herd::launcher::is_expected_process_alive(alive_owner, &["llama-herd"]) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    std::fs::write(&pids_file, format!("{alive_owner}:88888\n"))?;
+    llama_herd::launcher::kill_existing_servers();
+    assert!(pids_file.exists());
+    let content = std::fs::read_to_string(&pids_file)?;
+    assert!(content.contains(&format!("{alive_owner}:88888")));
 
     Ok(())
 }

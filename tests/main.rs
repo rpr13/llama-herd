@@ -56,6 +56,23 @@ fn test_parse_args_logic() {
 }
 
 #[test]
+fn test_parse_cli_args_router() {
+    let args = config::parse_cli_args(&["bin".into(), "--router".into()]);
+    assert!(!args.show_help);
+    assert!(!args.generate_ini);
+    assert!(args.start_router);
+
+    let default_args = config::parse_cli_args(&["bin".into()]);
+    assert!(!default_args.show_help);
+    assert!(!default_args.generate_ini);
+    assert!(!default_args.start_router);
+
+    let combined = config::parse_cli_args(&["bin".into(), "--ini".into(), "--router".into()]);
+    assert!(combined.generate_ini);
+    assert!(combined.start_router);
+}
+
+#[test]
 fn test_get_llama_herd_dir() -> TestResult {
     let _guard = ENV_MUTEX.lock().unwrap();
 
@@ -122,4 +139,21 @@ fn test_resolve_models_dir() -> TestResult {
     );
 
     Ok(())
+}
+
+#[test]
+fn test_help_examples_contain_only_kebab_case_keys() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_llama-herd"))
+        .arg("--help")
+        .output()
+        .expect("run --help");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for snake in ["flash_attn", "cache_type_k", "batch_size", "api_key"] {
+        assert!(
+            !stdout.contains(snake),
+            "--help must not suggest snake_case key '{snake}'"
+        );
+    }
+    assert!(stdout.contains("flash-attn"));
 }
